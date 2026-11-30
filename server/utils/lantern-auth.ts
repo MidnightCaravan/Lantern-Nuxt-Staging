@@ -209,6 +209,33 @@ export async function hashLanternVerificationToken(token: string): Promise<strin
   return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
+const LANTERN_MAIL_SENDER_NAME = 'Lantern'
+const LANTERN_DEFAULT_MAIL_ADDRESS = 'no-reply@lantern.local'
+
+function firstNonEmptyEnvValue(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return ''
+}
+
+/**
+ * Resolve the Brevo sender the way Flask does: LANTERN_MAIL_FROM, then the
+ * SMTP username, then no-reply@lantern.local (app.py:86-94 and
+ * lantern_email.py:22-25). A configured display name supplies the address;
+ * the visible sender name stays Lantern, matching Flask's Brevo payload.
+ */
+export function resolveLanternMailSender(env: Record<string, any>): { name: string; email: string } {
+  const configured = firstNonEmptyEnvValue(
+    env?.LANTERN_MAIL_FROM,
+    env?.MAIL_FROM,
+    env?.LANTERN_SMTP_USERNAME,
+  )
+  const displayNameMatch = /^[^<>]*<\s*([^<>]+?)\s*>$/.exec(configured)
+  const email = (displayNameMatch?.[1] ?? configured).trim()
+  return { name: LANTERN_MAIL_SENDER_NAME, email: email || LANTERN_DEFAULT_MAIL_ADDRESS }
+}
+
 export async function sendLanternVerificationEmail(
   event: any,
   email: string,
@@ -218,12 +245,12 @@ export async function sendLanternVerificationEmail(
 ): Promise<boolean> {
   const env = getLanternAuthEnv(event)
   const apiKey = env.LANTERN_BREVO_API_KEY
-  const sender = env.LANTERN_MAIL_FROM || env.MAIL_FROM
+  const sender = resolveLanternMailSender(env)
 
-  if (typeof apiKey !== 'string' || !apiKey.trim() || typeof sender !== 'string' || !sender.trim()) {
+  if (typeof apiKey !== 'string' || !apiKey.trim()) {
     console.error('[Lantern email] Missing configuration:', {
       apiKeyConfigured: typeof apiKey === 'string' && !!apiKey.trim(),
-      senderConfigured: typeof sender === 'string' && !!sender.trim(),
+      senderConfigured: true,
     })
     return false
   }
@@ -247,7 +274,7 @@ export async function sendLanternVerificationEmail(
     : `Welcome to Lantern.\n\nYour account has been created successfully.\n\nPlease verify your email address by opening this link:\n\n${verifyUrl}\n\nThis verification link expires in 24 hours.\n\nIf you did not create this account, you can safely ignore this email.\n\n— Lantern`
 
   const payload = {
-    sender: { name: 'Lantern', email: sender.trim() },
+    sender,
     to: [{ email }],
     subject,
     textContent,
@@ -266,7 +293,7 @@ export async function sendLanternVerificationEmail(
 
     if (!response.ok) {
       const safeMessage = typeof details.message === 'string'
-        ? details.message.replaceAll(sender.trim(), '[sender]').replaceAll(email, '[recipient]').slice(0, 400)
+        ? details.message.replaceAll(sender.email, '[sender]').replaceAll(email, '[recipient]').slice(0, 400)
         : 'Brevo returned an error.'
 
       console.error('[Lantern email] Brevo rejected the message:', {

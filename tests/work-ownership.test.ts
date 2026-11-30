@@ -1,10 +1,11 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import getWorkHandler from '../server/api/studio/works/[workId].get'
 import putWorkHandler from '../server/api/studio/works/[workId].put'
 import deleteWorkHandler from '../server/api/studio/works/[workId]/delete.post'
 import { createLanternSession } from '../server/utils/lantern-auth'
 import { callHandler, cookieValue } from './helpers/handler'
 import { createFakeD1, type FakeWork } from './helpers/fake-d1'
+import { createFakeR2 } from './helpers/fake-r2'
 
 const SECRET = 'lantern-test-session-secret-at-least-32-chars'
 const CSRF = 'lantern-test-csrf-token-at-least-32-chars'
@@ -153,7 +154,10 @@ describe('studio work ownership', () => {
   })
 
   it('deletes only owner-owned drafts and cleans up their stored media', async () => {
-    const bucket = { delete: vi.fn().mockResolvedValue(undefined) }
+    const bucket = createFakeR2()
+    await bucket.put('uploads/comics/10/page-1.jpg', 'page')
+    await bucket.put('uploads/covers/10/cover.jpg', 'cover')
+    await bucket.put('uploads/videos/10/video.mp4', 'video')
     const staging = createFakeD1({
       works: [draftWork({ cover: 'uploads/covers/10/cover.jpg', video_path: 'uploads/videos/10/video.mp4' })],
       chapters: [{
@@ -167,16 +171,56 @@ describe('studio work ownership', () => {
     const session = await sessionCookie(7, 'staging', env)
     const result = await callHandler(deleteWorkHandler, { env, ...requestOptions(session) })
     expect(result.status).toBe(200)
-    expect(result.json).toMatchObject({ ok: true })
+    expect(result.json).toEqual({ ok: true, message: '"Original title" was deleted.' })
     expect(staging.state.works).toHaveLength(0)
     expect(staging.state.comicPages).toHaveLength(0)
     expect(staging.state.comicEpisodes).toHaveLength(0)
     expect(staging.state.chapters).toHaveLength(0)
-    expect(bucket.delete.mock.calls.map(([key]) => key).sort()).toEqual([
+    expect([...bucket.deleted].sort()).toEqual([
       'uploads/comics/10/page-1.jpg',
       'uploads/covers/10/cover.jpg',
-      'uploads/videos/10/video.mp4',
     ])
+    expect(bucket.objects.has('uploads/videos/10/video.mp4')).toBe(true)
+  })
+
+  it('does not clean a nested cover path that Flask would reject', async () => {
+    const coverKey = 'uploads/covers/10/nested/cover.jpg'
+    const bucket = createFakeR2()
+    await bucket.put(coverKey, 'cover')
+    const staging = createFakeD1({ works: [draftWork({ cover: coverKey })] })
+    const env = envFor(createFakeD1(), staging, bucket)
+    const session = await sessionCookie(7, 'staging', env)
+    const result = await callHandler(deleteWorkHandler, { env, ...requestOptions(session) })
+
+    expect(result.status).toBe(200)
+    expect(bucket.deleted).toEqual([])
+    expect(bucket.objects.has(coverKey)).toBe(true)
+  })
+
+  it('does not report success when stored media cleanup fails', async () => {
+    const bucket = createFakeR2()
+    await bucket.put('uploads/covers/10/cover.jpg', 'cover')
+    bucket.delete.mockImplementationOnce(async () => { throw new Error('R2 unavailable') })
+    const staging = createFakeD1({
+      works: [draftWork({ cover: 'uploads/covers/10/cover.jpg' })],
+      chapters: [{
+        id: 30, work_id: 10, chapter_number: 1, title: 'Chapter 1', content: 'Text',
+        status: 'draft', created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z',
+      }],
+      comicEpisodes: [{ id: 20, work_id: 10 }],
+      comicPages: [{ episode_id: 20, image_path: 'uploads/comics/10/page-1.jpg' }],
+    })
+    const env = envFor(createFakeD1(), staging, bucket)
+    const session = await sessionCookie(7, 'staging', env)
+    const result = await callHandler(deleteWorkHandler, { env, ...requestOptions(session) })
+
+    expect(result.status).toBe(503)
+    expect(result.json.statusMessage).toBe('Could not remove one or more stored images. Please retry.')
+    expect(result.json.ok).toBeUndefined()
+    expect(staging.state.works).toHaveLength(1)
+    expect(staging.state.comicPages).toHaveLength(1)
+    expect(staging.state.comicEpisodes).toHaveLength(1)
+    expect(staging.state.chapters).toHaveLength(1)
   })
 
   it('refuses to delete a published work', async () => {

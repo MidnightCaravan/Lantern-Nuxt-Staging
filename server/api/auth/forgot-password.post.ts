@@ -1,5 +1,5 @@
 import { createError, getRequestURL, readBody, setResponseHeader } from 'h3'
-import { assertSameOriginAndCsrf } from '../../utils/lantern-auth'
+import { assertSameOriginAndCsrf, resolveLanternMailSender } from '../../utils/lantern-auth'
 import { checkAuthRateLimit } from '../../utils/lantern-rate-limits'
 import { studioEnv, studioNow } from '../../utils/lantern-studio'
 import { getAnonymousMutationDatabase } from '../../utils/lantern-writes'
@@ -9,22 +9,32 @@ async function sha256(value: string): Promise<string> { const digest = new Uint8
 async function sendMail(event: any, email: string, subject: string, body: string): Promise<boolean> {
   const env = studioEnv(event)
   const apiKey = env.LANTERN_BREVO_API_KEY
-  const fromValue = String(env.LANTERN_MAIL_FROM || env.MAIL_FROM || '').trim()
-  if (!apiKey || !fromValue) {
+  const sender = resolveLanternMailSender(env)
+  if (typeof apiKey !== 'string' || !apiKey.trim()) {
     console.error('[Lantern email] Missing configuration:', {
       apiKeyConfigured: typeof apiKey === 'string' && !!apiKey.trim(),
-      senderConfigured: !!fromValue,
+      senderConfigured: true,
     })
     return false
   }
-  const match = /^(.*?)\s*<([^>]+)>$/.exec(fromValue)
-  const sender = match ? { name: match[1].trim().replace(/^"|"$/g, ''), email: match[2].trim() } : { email: fromValue }
-  const response = await fetch('https://api.brevo.com/v3/smtp/email', { method: 'POST', headers: { 'api-key': String(apiKey), 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ sender, to: [{ email }], subject, textContent: body }) })
-  if (!response.ok) {
-    console.error('Lantern password reset email failed:', response.status)
+  try {
+    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: { 'api-key': String(apiKey), 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ sender, to: [{ email }], subject, textContent: body }),
+    })
+    if (!response.ok) {
+      console.error('[Lantern email] Password reset delivery failed:', response.status)
+      return false
+    }
+    return true
+  } catch (error: any) {
+    console.error('[Lantern email] Password reset request failed:', {
+      name: error?.name || 'Error',
+      message: error?.message || 'Unknown network error',
+    })
     return false
   }
-  return true
 }
 
 export default defineEventHandler(async (event) => {
