@@ -2,7 +2,14 @@ import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+
+// Every case here shells out to the real script with stub `npx`/`curl`
+// binaries, so each run costs several seconds. The default 5s timeout was
+// exceeded when the full suite ran these cases in parallel, producing a
+// load-dependent failure that says nothing about the script. Keep a generous
+// per-file budget instead of weakening any assertion.
+vi.setConfig({ testTimeout: 20_000 })
 
 const REPO = resolve(process.cwd())
 const SCRIPT = join(REPO, 'scripts/apply-staging-indexes-after-reset.sh')
