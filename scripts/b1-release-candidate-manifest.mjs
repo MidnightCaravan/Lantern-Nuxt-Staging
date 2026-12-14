@@ -3,83 +3,9 @@ import { createHash } from 'node:crypto'
 import { readFile, mkdir, writeFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const here = path.dirname(fileURLToPath(import.meta.url))
-const root = path.resolve(here, '..')
-const outputArg = process.argv[2] ?? '.cache/b1-release-candidate-manifest.json'
-const outputPath = path.resolve(root, outputArg)
-if (outputPath !== root && !outputPath.startsWith(root + path.sep)) {
-  throw new Error('Manifest output must remain inside this worktree.')
-}
-
-function git(args, options = {}) {
-  return execFileSync('git', args, { cwd: root, encoding: 'utf8', ...options })
-}
-
-function sha256(bytes) {
-  return createHash('sha256').update(bytes).digest('hex')
-}
-
-const head = git(['rev-parse', 'HEAD']).trim()
-const branch = git(['branch', '--show-current']).trim() || null
-const releaseState = JSON.parse(await readFile(path.join(root, 'docs/release-gates.json'), 'utf8'))
-const configuredSourceCommit = releaseState.sourceCommit
-let sourceCommitIsAncestor = false
-try {
-  execFileSync('git', ['merge-base', '--is-ancestor', configuredSourceCommit, head], { cwd: root, stdio: 'ignore' })
-  sourceCommitIsAncestor = true
-} catch {}
-
-const committed = git(['diff', '--name-status', `${configuredSourceCommit}..${head}`])
-  .trim().split('\n').filter(Boolean).map(line => {
-    const tab = line.indexOf('\t')
-    return { status: line.slice(0, tab), path: line.slice(tab + 1) }
-  })
-
-const statusRaw = execFileSync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: root })
-const statusEntries = statusRaw.toString('utf8').split('\0').filter(Boolean)
-const worktreeFiles = []
-for (let i = 0; i < statusEntries.length; i++) {
-  const entry = statusEntries[i]
-  const status = entry.slice(0, 2)
-  let relativePath = entry.slice(3)
-  if (status.includes('R') || status.includes('C')) {
-    i++
-    relativePath = statusEntries[i]
-  }
-  if (!relativePath || relativePath === outputArg) continue
-  const fullPath = path.resolve(root, relativePath)
-  if (!fullPath.startsWith(root + path.sep)) throw new Error(`Unsafe path in Git status: ${relativePath}`)
-  const contents = await readFile(fullPath)
-  const fileStat = await stat(fullPath)
-  let headContentSha256 = null
-  try {
-    const headBytes = execFileSync('git', ['show', `HEAD:${relativePath}`], { cwd: root, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
-    headContentSha256 = sha256(headBytes)
-  } catch {}
-  let diffSha256 = null
-  if (status !== '??') {
-    const diffBytes = execFileSync('git', ['diff', '--binary', '--', relativePath], { cwd: root, maxBuffer: 64 * 1024 * 1024 })
-    diffSha256 = sha256(diffBytes)
-  }
-  worktreeFiles.push({
-    status,
-    path: relativePath,
-    workingFileMode: (fileStat.mode & 0o111) !== 0 ? 'executable' : 'regular',
-    headContentSha256,
-    workingContentSha256: sha256(contents),
-    unstagedDiffSha256: diffSha256,
-  })
-}
-
-const rootWrangler = JSON.parse(await readFile(path.join(root, 'wrangler.json'), 'utf8'))
-const releaseWrangler = JSON.parse((await readFile(path.join(root, 'wrangler.release.jsonc'), 'utf8'))
-  .split('\n').filter(line => !/^\s*\/\//.test(line)).join('\n'))
-const mediaWrangler = JSON.parse((await readFile(path.join(root, 'wrangler.media-release.jsonc'), 'utf8'))
-  .split('\n').filter(line => !/^\s*\/\//.test(line)).join('\n'))
-const gateCheckSource = await readFile(path.join(root, 'scripts/release-gate.mjs'), 'utf8')
-const signoffExists = await readFile(path.join(root, 'docs/release-signoff.json'), 'utf8').then(() => true).catch(() => false)
+export const PHASE_A_SIGNOFF_COMMIT = 'f62b0abada1ee5b3ba1b0397ae9bfead1245e9de'
 
 const runtimePaths = [
   'app/middleware/auth.ts',
@@ -98,106 +24,396 @@ const deploymentPaths = [
   'lantern-media-release/pyproject.toml',
   'lantern-media-release/pylock.toml',
 ]
-const localRuntimeChanges = worktreeFiles.filter(file => runtimePaths.includes(file.path)).map(file => file.path)
-const manifest = {
-  schema: 'lantern-b1-release-candidate-manifest/v1',
-  generatedAtUtc: new Date().toISOString(),
-  worktree: path.basename(root),
-  head: { commit: head, shortCommit: head.slice(0, 7), branch, detached: branch === null },
-  releaseGate: {
-    configuredSourceCommit,
-    sourceCommitIsAncestor,
-    effectiveCommitBehavior: gateCheckSource.includes("rev-parse', '--short', 'HEAD'")
-      ? 'release:check replaces docs/release-gates.json sourceCommit with current HEAD before validating sign-off'
-      : 'inspect scripts/release-gate.mjs',
-    signoffPresent: signoffExists,
-    gates: Object.fromEntries(Object.entries(releaseState.gates ?? {}).map(([id, gate]) => [id, { pass: gate.pass, blockers: gate.blockers ?? [] }])),
-    b1: { closed: releaseState.blockers?.B1?.closed ?? null },
-  },
-  committedChangesSinceConfiguredSource: {
-    count: committed.length,
-    files: committed,
-  },
-  priorOwnerWorktreeInventoryAtB1FollowupStart: {
-    modifiedTrackedCount: 9,
-    modifiedTracked: [
-      'app/pages/login.vue',
-      'docs/CUTOVER_READINESS.md',
-      'docs/PARITY_HARNESS.md',
-      'docs/REMAINING_DIFFERENCES_20261121.md',
-      'server/api/auth/csrf.get.ts',
-      'server/utils/lantern-auth.ts',
-      'server/utils/lantern-writes.ts',
-      'tests/auth.test.ts',
-      'tests/index-application-script.test.ts',
-    ],
-    untrackedCount: 5,
-    untracked: [
-      'docs/COMPLETION_SPRINT_20261207.md',
-      'scripts/browser-csrf-check.mjs',
-      'tests/auth-csrf-browser.test.ts',
-      'tests/auth-login-environment.test.ts',
-      'wrangler.json',
-    ],
-    note: 'These files were present before cache recovery and B1 release-manifest/preflight tooling was added; all are included in the current worktree inventory below.',
-  },
-  workingTree: {
-    clean: worktreeFiles.length === 0,
-    modifiedTrackedCount: worktreeFiles.filter(file => file.status !== '??').length,
-    untrackedCount: worktreeFiles.filter(file => file.status === '??').length,
-    files: worktreeFiles,
-  },
-  deploymentConfiguration: {
-    localVerificationWrangler: {
-      name: rootWrangler.name,
-      remoteD1: (rootWrangler.d1_databases ?? []).some(db => db.remote === true),
-      remoteR2: (rootWrangler.r2_buckets ?? []).some(bucket => bucket.remote === true),
-      classification: 'local-only config; does not select production release configuration',
+
+function git(root, args, options = {}) {
+  return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', ...options })
+}
+
+function sha256(bytes) {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
+function short(commit) {
+  return typeof commit === 'string' ? commit.slice(0, 7) : null
+}
+
+async function readJsonIfPresent(file) {
+  try {
+    return JSON.parse(await readFile(file, 'utf8'))
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null
+    throw error
+  }
+}
+
+async function readTextIfPresent(file) {
+  try {
+    return await readFile(file, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null
+    throw error
+  }
+}
+
+function parseJsonc(source) {
+  if (typeof source !== 'string') return null
+  return JSON.parse(source.split('\n').filter((line) => !/^\s*\/\//.test(line)).join('\n'))
+}
+
+async function collectArtifactState(root, head) {
+  const relativePath = '.output/release-manifest.json'
+  try {
+    const manifest = JSON.parse(await readFile(path.join(root, relativePath), 'utf8'))
+    return {
+      path: relativePath,
+      present: true,
+      sourceCommit: typeof manifest?.sourceCommit === 'string' ? manifest.sourceCommit : null,
+      buildId: typeof manifest?.buildId === 'string' ? manifest.buildId : null,
+      artifactDirectory: typeof manifest?.artifactDirectory === 'string' ? manifest.artifactDirectory : null,
+      matchesHead: manifest?.sourceCommit === head,
+      problem: null,
+    }
+  } catch (error) {
+    const missing = error?.code === 'ENOENT'
+    return {
+      path: relativePath,
+      present: false,
+      sourceCommit: null,
+      buildId: null,
+      artifactDirectory: null,
+      matchesHead: false,
+      problem: missing ? 'missing' : 'unreadable_or_invalid_json',
+    }
+  }
+}
+
+/**
+ * Derives the candidate assessment from the current tree instead of fixed
+ * historical facts. `gates` and `blockers` are evaluated as recorded; the
+ * configured `sourceCommit` and the sign-off commit are compared with HEAD so a
+ * Phase A approval is never presented as approval of a later candidate.
+ */
+export function assessReleaseReadiness({
+  head,
+  worktreeFiles,
+  releaseState,
+  signoff,
+  artifact,
+  committedChanges,
+}) {
+  const gates = releaseState?.gates && typeof releaseState.gates === 'object' ? releaseState.gates : {}
+  const blockers = releaseState?.blockers && typeof releaseState.blockers === 'object' ? releaseState.blockers : {}
+  const configuredSourceCommit = typeof releaseState?.sourceCommit === 'string' ? releaseState.sourceCommit : null
+  const failingGates = Object.entries(gates)
+    .filter(([, gate]) => !gate?.pass)
+    .map(([id, gate]) => ({ id, title: gate?.title ?? id }))
+  const openBlockers = Object.entries(blockers)
+    .filter(([, blocker]) => !blocker?.closed)
+    .map(([id, blocker]) => ({ id, title: blocker?.title ?? id }))
+
+  const modifiedTrackedCount = worktreeFiles.filter((file) => file.status !== '??').length
+  const untrackedCount = worktreeFiles.filter((file) => file.status === '??').length
+  const seen = new Set()
+  const reasons = []
+  const addReason = (reason) => {
+    if (!seen.has(reason)) {
+      seen.add(reason)
+      reasons.push(reason)
+    }
+  }
+
+  if (worktreeFiles.length) {
+    addReason(`worktree is not clean: ${modifiedTrackedCount} modified tracked file(s) and ${untrackedCount} untracked file(s)`)
+  }
+  for (const gate of failingGates) {
+    addReason(`${gate.id}: ${gate.title} is not passing`)
+  }
+  for (const blocker of openBlockers) {
+    addReason(`${blocker.id}: ${blocker.title} is not closed`)
+  }
+
+  const signoffCommit = typeof signoff?.commit === 'string' ? signoff.commit : null
+  const signoffPresent = signoff !== null && signoff !== undefined
+  const signoffMatchesConfiguredSourceCommit = Boolean(
+    signoffCommit && configuredSourceCommit && signoffCommit === configuredSourceCommit,
+  )
+  const signoffMatchesHead = Boolean(signoffCommit && signoffCommit === head)
+  const configuredSourceCommitMatchesHead = Boolean(configuredSourceCommit && configuredSourceCommit === head)
+
+  if (!signoffPresent) {
+    addReason(`no release sign-off file exists; a new single-owner sign-off bound to HEAD ${short(head)} is required`)
+  } else if (!signoffMatchesHead) {
+    if (signoffCommit === PHASE_A_SIGNOFF_COMMIT) {
+      addReason(`Phase A sign-off covers ${short(signoffCommit)}, not worktree HEAD ${short(head)}; it does not approve the current candidate`)
+    } else {
+      addReason(`sign-off commit ${short(signoffCommit) ?? 'missing'} does not match worktree HEAD ${short(head)}`)
+    }
+  }
+  if (!configuredSourceCommitMatchesHead) {
+    addReason(`release gate sourceCommit ${short(configuredSourceCommit) ?? 'missing'} differs from worktree HEAD ${short(head)}`)
+  }
+  if (signoffPresent && configuredSourceCommitMatchesHead && !signoffMatchesConfiguredSourceCommit) {
+    addReason(`sign-off commit ${short(signoffCommit) ?? 'missing'} does not match configured sourceCommit ${short(configuredSourceCommit)}`)
+  }
+
+  const artifactPresent = artifact?.present === true
+  const artifactMatchesHead = artifactPresent && artifact?.sourceCommit === head
+  if (!artifactPresent) {
+    addReason(`candidate release artifact ${artifact?.path ?? '.output/release-manifest.json'} is missing for HEAD ${short(head)}`)
+  } else if (!artifactMatchesHead) {
+    addReason(`candidate release artifact was built from ${short(artifact.sourceCommit) ?? 'an unknown commit'}, not worktree HEAD ${short(head)}`)
+  }
+
+  const conditions = {
+    worktreeClean: worktreeFiles.length === 0,
+    allGatesPassing: failingGates.length === 0,
+    allBlockersClosed: openBlockers.length === 0,
+    b1Closed: blockers?.B1?.closed === true,
+    g1Passing: gates?.G1?.pass === true,
+    configuredSourceCommitMatchesHead,
+    signoffPresent,
+    signoffMatchesConfiguredSourceCommit,
+    signoffMatchesHead,
+    candidateArtifactPresent: artifactPresent,
+    candidateArtifactMatchesHead: artifactMatchesHead,
+  }
+  const ready = Object.values(conditions).every(Boolean)
+  const newCandidateApprovalRequired = !(configuredSourceCommitMatchesHead && signoffMatchesHead)
+
+  return {
+    status: ready ? 'ready' : 'blocked',
+    exactDeployableIdentity: ready ? head : null,
+    conditions,
+    phaseASignoff: {
+      historicalCommit: PHASE_A_SIGNOFF_COMMIT,
+      recordedCommit: signoffCommit,
+      recordedDate: signoff?.roles?.applicationOwner?.date ?? null,
+      approvedForPhaseACandidate: signoffCommit === PHASE_A_SIGNOFF_COMMIT,
+      approvedForCurrentHead: signoffMatchesHead,
+      note: signoffMatchesHead
+        ? 'The recorded sign-off commit matches the current worktree HEAD.'
+        : 'A Phase A sign-off, or any sign-off bound to a different commit, does not approve the current candidate.',
     },
-    releaseNuxt: {
-      name: releaseWrangler.name,
-      main: releaseWrangler.main,
-      assetsDirectory: releaseWrangler.assets?.directory,
-      serviceBindings: releaseWrangler.services ?? [],
-      productionWriteFlagPresent: Object.hasOwn(releaseWrangler.vars ?? {}, 'LANTERN_ENABLE_PRODUCTION_WRITES'),
-      workersDev: releaseWrangler.workers_dev,
-      previewUrls: releaseWrangler.preview_urls,
-    },
-    releaseMedia: {
-      name: mediaWrangler.name,
-      main: mediaWrangler.main,
-      workersDev: mediaWrangler.workers_dev,
-      previewUrls: mediaWrangler.preview_urls,
-      d1BindingsDeclared: Boolean(mediaWrangler.d1_databases?.length),
-      r2Bindings: mediaWrangler.r2_buckets ?? [],
-    },
-    verificationBuildNotReleaseArtifact: {
-      configuredOutputPath: '.cache/b1-nitro-output',
-      releaseConfigExpectedOutputPath: releaseWrangler.main,
-      deployable: false,
-      reason: 'isolated verification output does not populate the release config .output entrypoint/assets paths',
-    },
-  },
-  releaseReadinessAssessment: {
-    exactDeployableIdentity: null,
-    status: 'blocked',
-    reasons: [
-      'release gate sourceCommit remains 962cd95 while worktree HEAD is 6c63746',
-      'worktree contains modified tracked and untracked files',
-      'no genuine commit-matched release sign-off exists',
-      'B1/G1 production metadata and runtime activation evidence remain open',
-    ],
+    newCandidateApprovalRequired,
+    nextRequiredAction: newCandidateApprovalRequired
+      ? `Record a fresh single-owner sign-off pinned to the full current HEAD ${head ?? 'commit'} before release.`
+      : null,
+    reasons,
     sourceChangesToReconcile: {
-      runtimeAffectingCommittedPaths: committed.map(change => change.path).filter(file => runtimePaths.includes(file)),
-      runtimeAffectingLocalPaths: localRuntimeChanges,
-      deploymentCriticalCommittedPaths: committed.map(change => change.path).filter(file => deploymentPaths.includes(file)),
-      deploymentCriticalLocalPaths: worktreeFiles.map(file => file.path).filter(file => deploymentPaths.includes(file)),
+      runtimeAffectingCommittedPaths: committedChanges.map((change) => change.path).filter((file) => runtimePaths.includes(file)),
+      runtimeAffectingLocalPaths: worktreeFiles.map((file) => file.path).filter((file) => runtimePaths.includes(file)),
+      deploymentCriticalCommittedPaths: committedChanges.map((change) => change.path).filter((file) => deploymentPaths.includes(file)),
+      deploymentCriticalLocalPaths: worktreeFiles.map((file) => file.path).filter((file) => deploymentPaths.includes(file)),
       allOtherCommittedDiffPathsAreRecordedAbove: true,
       localTestsDocsAndConfigurationAreRecordedByStatusAndSha256: true,
     },
-  },
+  }
 }
 
-await mkdir(path.dirname(outputPath), { recursive: true })
-await writeFile(outputPath, JSON.stringify(manifest, null, 2) + '\n', { flag: 'w', mode: 0o600 })
-console.log(path.relative(root, outputPath))
+export async function buildManifest(root, options = {}) {
+  const outputArg = options.outputArg ?? '.cache/b1-release-candidate-manifest.json'
+  const outputPath = path.resolve(root, outputArg)
+  if (outputPath !== root && !outputPath.startsWith(root + path.sep)) {
+    throw new Error('Manifest output must remain inside this worktree.')
+  }
+
+  const head = git(root, ['rev-parse', 'HEAD']).trim()
+  const branch = git(root, ['branch', '--show-current']).trim() || null
+  const releaseState = (await readJsonIfPresent(path.join(root, 'docs/release-gates.json'))) ?? {}
+  const signoff = await readJsonIfPresent(path.join(root, 'docs/release-signoff.json'))
+  const configuredSourceCommit = typeof releaseState.sourceCommit === 'string' ? releaseState.sourceCommit : null
+
+  let sourceCommitIsAncestor = false
+  if (configuredSourceCommit) {
+    try {
+      execFileSync('git', ['-C', root, 'merge-base', '--is-ancestor', configuredSourceCommit, head], { stdio: 'ignore' })
+      sourceCommitIsAncestor = true
+    } catch {}
+  }
+
+  let committed = []
+  if (configuredSourceCommit) {
+    try {
+      committed = git(root, ['diff', '--name-status', `${configuredSourceCommit}..${head}`], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+        .trim().split('\n').filter(Boolean).map((line) => {
+          const tab = line.indexOf('\t')
+          return { status: line.slice(0, tab), path: line.slice(tab + 1) }
+        })
+    } catch {}
+  }
+
+  const statusRaw = execFileSync('git', ['-C', root, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], { encoding: 'buffer' })
+  const statusEntries = statusRaw.toString('utf8').split('\0').filter(Boolean)
+  const worktreeFiles = []
+  for (let i = 0; i < statusEntries.length; i++) {
+    const entry = statusEntries[i]
+    const status = entry.slice(0, 2)
+    let relativePath = entry.slice(3)
+    if (status.includes('R') || status.includes('C')) {
+      i++
+      relativePath = statusEntries[i]
+    }
+    if (!relativePath || relativePath === outputArg) continue
+    const fullPath = path.resolve(root, relativePath)
+    if (!fullPath.startsWith(root + path.sep)) throw new Error(`Unsafe path in Git status: ${relativePath}`)
+    const contents = await readFile(fullPath)
+    const fileStat = await stat(fullPath)
+    let headContentSha256 = null
+    try {
+      const headBytes = execFileSync('git', ['-C', root, 'show', `HEAD:${relativePath}`], { maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
+      headContentSha256 = sha256(headBytes)
+    } catch {}
+    let diffSha256 = null
+    if (status !== '??') {
+      const diffBytes = execFileSync('git', ['-C', root, 'diff', '--binary', '--', relativePath], { maxBuffer: 64 * 1024 * 1024 })
+      diffSha256 = sha256(diffBytes)
+    }
+    worktreeFiles.push({
+      status,
+      path: relativePath,
+      workingFileMode: (fileStat.mode & 0o111) !== 0 ? 'executable' : 'regular',
+      headContentSha256,
+      workingContentSha256: sha256(contents),
+      unstagedDiffSha256: diffSha256,
+    })
+  }
+
+  const rootWrangler = await readJsonIfPresent(path.join(root, 'wrangler.json'))
+  const releaseWrangler = parseJsonc(await readTextIfPresent(path.join(root, 'wrangler.release.jsonc')))
+  const mediaWrangler = parseJsonc(await readTextIfPresent(path.join(root, 'wrangler.media-release.jsonc')))
+  const gateCheckSource = await readTextIfPresent(path.join(root, 'scripts/release-gate.mjs'))
+  const artifact = await collectArtifactState(root, head)
+  const localRuntimeChanges = worktreeFiles.filter((file) => runtimePaths.includes(file.path)).map((file) => file.path)
+
+  const manifest = {
+    schema: 'lantern-b1-release-candidate-manifest/v1',
+    generatedAtUtc: new Date().toISOString(),
+    worktree: path.basename(root),
+    head: { commit: head, shortCommit: short(head), branch, detached: branch === null },
+    releaseGate: {
+      configuredSourceCommit,
+      sourceCommitIsAncestor,
+      effectiveCommitBehavior: gateCheckSource?.includes('rev-parse')
+        ? 'release:check evaluates the pinned docs/release-gates.json and sign-off without substituting the current HEAD'
+        : 'release-gate behavior could not be inspected; verify docs/release-gates.json sourceCommit directly',
+      signoffPresent: signoff !== null,
+      signoffCommit: typeof signoff?.commit === 'string' ? signoff.commit : null,
+      gates: Object.fromEntries(Object.entries(releaseState.gates ?? {}).map(([id, gate]) => [id, { pass: gate.pass, blockers: gate.blockers ?? [] }])),
+      b1: { closed: releaseState.blockers?.B1?.closed ?? null },
+      g1: { pass: releaseState.gates?.G1?.pass ?? null },
+    },
+    committedChangesSinceConfiguredSource: {
+      count: committed.length,
+      files: committed,
+    },
+    // Historical snapshot only. It is retained for traceability and is not a
+    // statement about the current worktree; see `workingTree` for live status.
+    priorOwnerWorktreeInventoryAtB1FollowupStart: {
+      historical: true,
+      capturedFor: 'B1 follow-up start, 2026-12-08',
+      supersededBy: 'workingTree',
+      modifiedTrackedCount: 9,
+      modifiedTracked: [
+        'app/pages/login.vue',
+        'docs/CUTOVER_READINESS.md',
+        'docs/PARITY_HARNESS.md',
+        'docs/REMAINING_DIFFERENCES_20261121.md',
+        'server/api/auth/csrf.get.ts',
+        'server/utils/lantern-auth.ts',
+        'server/utils/lantern-writes.ts',
+        'tests/auth.test.ts',
+        'tests/index-application-script.test.ts',
+      ],
+      untrackedCount: 5,
+      untracked: [
+        'docs/COMPLETION_SPRINT_20261207.md',
+        'scripts/browser-csrf-check.mjs',
+        'tests/auth-csrf-browser.test.ts',
+        'tests/auth-login-environment.test.ts',
+        'wrangler.json',
+      ],
+      note: 'Historical inventory captured before cache recovery and B1 release-manifest/preflight tooling was added. It does not describe the current worktree.',
+    },
+    workingTree: {
+      clean: worktreeFiles.length === 0,
+      modifiedTrackedCount: worktreeFiles.filter((file) => file.status !== '??').length,
+      untrackedCount: worktreeFiles.filter((file) => file.status === '??').length,
+      files: worktreeFiles,
+    },
+    candidateArtifact: artifact,
+    deploymentConfiguration: {
+      localVerificationWrangler: rootWrangler
+        ? {
+            name: rootWrangler.name,
+            remoteD1: (rootWrangler.d1_databases ?? []).some((db) => db.remote === true),
+            remoteR2: (rootWrangler.r2_buckets ?? []).some((bucket) => bucket.remote === true),
+            classification: 'local-only config; does not select production release configuration',
+          }
+        : {
+            present: false,
+            classification: 'local-only config is absent; it is not required for the release candidate',
+          },
+      releaseNuxt: releaseWrangler
+        ? {
+            name: releaseWrangler.name,
+            main: releaseWrangler.main,
+            assetsDirectory: releaseWrangler.assets?.directory,
+            serviceBindings: releaseWrangler.services ?? [],
+            productionWriteFlagPresent: Object.hasOwn(releaseWrangler.vars ?? {}, 'LANTERN_ENABLE_PRODUCTION_WRITES'),
+            workersDev: releaseWrangler.workers_dev,
+            previewUrls: releaseWrangler.preview_urls,
+          }
+        : null,
+      releaseMedia: mediaWrangler
+        ? {
+            name: mediaWrangler.name,
+            main: mediaWrangler.main,
+            workersDev: mediaWrangler.workers_dev,
+            previewUrls: mediaWrangler.preview_urls,
+            d1BindingsDeclared: Boolean(mediaWrangler.d1_databases?.length),
+            r2Bindings: mediaWrangler.r2_buckets ?? [],
+          }
+        : null,
+      verificationBuildNotReleaseArtifact: {
+        configuredOutputPath: '.cache/b1-nitro-output',
+        releaseConfigExpectedOutputPath: releaseWrangler?.main ?? null,
+        deployable: false,
+        reason: 'isolated verification output does not populate the release config .output entrypoint/assets paths',
+      },
+    },
+    releaseReadinessAssessment: assessReleaseReadiness({
+      head,
+      worktreeFiles,
+      releaseState,
+      signoff,
+      artifact,
+      committedChanges: committed,
+    }),
+  }
+
+  if (localRuntimeChanges.length !== manifest.releaseReadinessAssessment.sourceChangesToReconcile.runtimeAffectingLocalPaths.length) {
+    throw new Error('release readiness assessment did not record every local runtime change')
+  }
+
+  return manifest
+}
+
+async function main() {
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const root = path.resolve(here, '..')
+  const outputArg = process.argv[2] ?? '.cache/b1-release-candidate-manifest.json'
+  const outputPath = path.resolve(root, outputArg)
+  const manifest = await buildManifest(root, { outputArg })
+  await mkdir(path.dirname(outputPath), { recursive: true })
+  await writeFile(outputPath, JSON.stringify(manifest, null, 2) + '\n', { flag: 'w', mode: 0o600 })
+  console.log(path.relative(root, outputPath))
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((error) => {
+    console.error(`B1 release candidate manifest failed: ${error?.message ?? error}`)
+    process.exit(1)
+  })
+}
