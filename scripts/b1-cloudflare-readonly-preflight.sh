@@ -13,7 +13,12 @@ umask 077
 # Worker version inspection uses only the metadata-only version list endpoint.
 # The per-version detail endpoint is not called: it requires Workers Content
 # Read-Only and can return module code. Worker Cache metadata is read from
-# cache_options and exports[].cache; absent fields stay UNVERIFIED.
+# cache_options and exports[].cache; absent fields stay UNVERIFIED. Cache state
+# is evaluated across every active version and entrypoint, honoring explicit
+# entrypoint overrides of the global cache.enabled setting; "disabled" is
+# reported only when every active entrypoint is verified disabled. Binding
+# verification requires the exact binding name plus expected database/bucket
+# identifier and reports mismatches as mismatches.
 
 if [[ "${1:-}" == "--help" || "$#" -lt 1 || "$#" -gt 2 ]]; then
   printf 'Usage: %s <account-id> [optional-zone-id]\n' "$0" >&2
@@ -67,6 +72,16 @@ import urllib.parse
 import urllib.request
 
 ROOT = pathlib.Path.cwd().resolve()
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "scripts"))
+from b1_preflight_cache import (  # noqa: E402
+    binding_status,
+    safe_cache_options,
+    safe_entrypoints,
+    summarize_binding_statuses,
+    summarize_worker_cache,
+)
+
 ACCOUNT_ID = os.environ["ACCOUNT_ID"]
 ZONE_ID = os.environ["ZONE_ID"]
 TOKEN = os.environ["CLOUDFLARE_API_TOKEN"]
@@ -132,33 +147,6 @@ def safe_binding(binding):
 def result_value(result, key, default=None):
     return result.get(key, default) if isinstance(result, dict) else default
 
-def safe_cache_options(value):
-    if not isinstance(value, dict):
-        return None
-    return {
-        key: value[key] for key in ("enabled", "cross_version_cache")
-        if isinstance(value.get(key), bool)
-    }
-
-def safe_entrypoints(value):
-    entries = []
-    if isinstance(value, dict):
-        iterable = value.items()
-    elif isinstance(value, list):
-        iterable = ((item.get("name"), item) for item in value if isinstance(item, dict))
-    else:
-        return entries
-    for name, item in iterable:
-        # Version metadata exposes per-entrypoint cache as exports.<name>.cache.
-        cache_value = item.get("cache", item.get("cache_options")) if isinstance(item, dict) else None
-        options = safe_cache_options(cache_value)
-        entries.append({
-            "entrypoint": name if isinstance(name, str) else None,
-            "enabled": options.get("enabled") if isinstance(options, dict) and isinstance(options.get("enabled"), bool) else None,
-            "status": "verified_from_metadata" if isinstance(options, dict) and isinstance(options.get("enabled"), bool) else "UNVERIFIED",
-        })
-    return entries
-
 VERSION_LIST_MAX_PAGES = 20
 
 def fetch_version_index(worker_encoded):
@@ -210,13 +198,14 @@ def fetch_version_index(worker_encoded):
 def version_summary(version_id, page_state):
     item = page_state["index"].get(version_id) if isinstance(page_state.get("index"), dict) else None
     if isinstance(item, dict):
+        version_cache = safe_cache_options(item.get("cache_options"))
         return {
             "status": "verified_from_metadata_list",
             "version_id": item.get("id", version_id),
             "number": item.get("number"),
             "created_on": item.get("created_on"),
-            "cache_options": safe_cache_options(item.get("cache_options")),
-            "entrypoints": safe_entrypoints(item.get("exports")),
+            "cache_options": version_cache,
+            "entrypoints": safe_entrypoints(item.get("exports"), version_cache),
         }
     return {
         "status": "UNVERIFIED",
@@ -272,6 +261,7 @@ def list_result(result, key):
     return []
 
 worker_names = ("lantern", "lantern-media")
+cache_summaries = {}
 
 for worker_name in worker_names:
     encoded = urllib.parse.quote(worker_name, safe="")
@@ -324,17 +314,29 @@ for worker_name in worker_names:
     subdomain = {key: subdomain_result.get(key) for key in ("enabled", "previews_enabled") if isinstance(subdomain_result, dict) and isinstance(subdomain_result.get(key), bool)}
     deployment_items = deployment_summaries
     active_deployment = next((d for d in deployment_items if d.get("current_by_latest_timestamp")), None)
-    active_version_ids = [v.get("version_id") for v in active_deployment.get("versions", []) if v.get("version_id") and (not isinstance(v.get("percentage"), (int, float)) or v.get("percentage") > 0)] if active_deployment else []
-    active_version_cache = None
-    active_entrypoint_cache = []
-    for active_version_id in active_version_ids:
-        active_item = version_index.get(active_version_id)
-        if not isinstance(active_item, dict):
-            continue
-        if active_version_cache is None:
-            active_version_cache = safe_cache_options(active_item.get("cache_options"))
-        if not active_entrypoint_cache:
-            active_entrypoint_cache = safe_entrypoints(active_item.get("exports"))
+    active_version_ids = []
+    active_versions = []
+    if active_deployment:
+        for active_version in active_deployment.get("versions", []):
+            if not isinstance(active_version, dict):
+                continue
+            active_version_id = active_version.get("version_id")
+            percentage = active_version.get("percentage")
+            if not isinstance(active_version_id, str) or not active_version_id:
+                continue
+            if isinstance(percentage, (int, float)) and percentage <= 0:
+                continue
+            if active_version_id in active_version_ids:
+                continue
+            active_version_ids.append(active_version_id)
+            metadata = version_index.get(active_version_id)
+            active_versions.append({
+                "version_id": active_version_id,
+                "percentage": percentage,
+                "metadata": metadata if isinstance(metadata, dict) else None,
+            })
+    cache_summary = summarize_worker_cache(safe_cache_options_value, active_versions)
+    cache_summaries[worker_name] = cache_summary
     if worker_name == "lantern":
         if settings_check["ok"] and isinstance(safe_settings_bindings, list):
             media_bindings = [b for b in safe_settings_bindings if b.get("name") == "LANTERN_MEDIA_ORIGIN" and b.get("type") == "service"]
@@ -342,22 +344,30 @@ for worker_name in worker_names:
                 "binding_name": "LANTERN_MEDIA_ORIGIN",
                 "expected_service": "lantern-media",
                 "observed_services": [b.get("service") for b in media_bindings if isinstance(b.get("service"), str)],
-                "status": "confirmed_in_worker_settings" if any(b.get("service") == "lantern-media" for b in media_bindings) else ("mismatch_or_absent" if media_bindings else "absent"),
+                "status": "confirmed_in_worker_settings" if any(b.get("service") == "lantern-media" for b in media_bindings) else ("mismatch" if media_bindings else "absent"),
             }
         else:
             report["checks"]["lantern_media_service_binding"] = {
                 "binding_name": "LANTERN_MEDIA_ORIGIN",
                 "expected_service": "lantern-media",
-                "status": "unverified_settings_metadata_unavailable",
+                "status": "UNVERIFIED",
             }
         d1_bindings = [b for b in (safe_settings_bindings or []) if b.get("type") == "d1"]
         expected_d1_id = "bf50e1be-81d7-4cd1-b082-8aa03a784860"
+        d1_result = binding_status(
+            safe_settings_bindings if settings_check["ok"] else None,
+            "d1",
+            "lantern_db",
+            ("database_id", "id"),
+            expected_d1_id,
+        )
         report["checks"]["production_d1_binding_metadata"] = {
             "expected_binding": "lantern_db",
             "expected_database_id": expected_d1_id,
-            "status": "verified_from_worker_settings" if settings_check["ok"] and isinstance(safe_settings_bindings, list) else "UNVERIFIED",
+            "status": d1_result["status"],
             "bindings": d1_bindings,
-            "matches_release_config": any(b.get("name") == "lantern_db" and (b.get("database_id") == expected_d1_id or b.get("id") == expected_d1_id) for b in d1_bindings),
+            "matches_release_config": d1_result["status"] == "verified",
+            "identifier_matches_other_name": d1_result["identifier_matches_other_name"],
             "d1_api_called": False,
             "row_queries_performed": False,
         }
@@ -373,10 +383,8 @@ for worker_name in worker_names:
             "endpoint": "metadata-only version list; no per-version detail or content request",
         },
         "active_version_ids": active_version_ids,
-        "active_version_metadata": {
-            "cache_options": active_version_cache,
-            "entrypoints": active_entrypoint_cache,
-        },
+        "active_versions": cache_summary["active_versions"],
+        "active_entrypoints": cache_summary["effective_entrypoints"],
         "settings": {**settings_check, "bindings": safe_settings_bindings, "cache_options": safe_cache_options_value},
         "workers_dev_and_preview_urls": {**subdomain_check, **subdomain},
     }
@@ -390,17 +398,26 @@ report["checks"]["production_r2_binding_metadata"] = {
 for worker_name in worker_names:
     worker_check = report["checks"].get("worker_" + worker_name.replace("-", "_"), {})
     settings = worker_check.get("settings", {})
-    bindings = settings.get("bindings")
+    bindings = settings.get("bindings") if settings.get("ok") and isinstance(settings.get("bindings"), list) else None
     r2_bindings = [b for b in bindings if b.get("type") == "r2_bucket"] if isinstance(bindings, list) else None
+    r2_result = binding_status(
+        bindings,
+        "r2_bucket",
+        "lantern_media",
+        ("bucket_name",),
+        "lantern-media",
+    )
     report["checks"]["production_r2_binding_metadata"]["workers"][worker_name] = {
-        "status": "verified_from_worker_settings" if settings.get("ok") and isinstance(bindings, list) else "UNVERIFIED",
+        "status": r2_result["status"],
         "expected_binding": "lantern_media",
         "expected_bucket": "lantern-media",
         "bindings": r2_bindings,
-        "matches_release_config": any(b.get("name") == "lantern_media" and b.get("bucket_name") == "lantern-media" for b in (r2_bindings or [])),
+        "matches_release_config": r2_result["status"] == "verified",
+        "identifier_matches_other_name": r2_result["identifier_matches_other_name"],
     }
-if all(item["status"] == "verified_from_worker_settings" for item in report["checks"]["production_r2_binding_metadata"]["workers"].values()):
-    report["checks"]["production_r2_binding_metadata"]["status"] = "verified_from_worker_settings"
+report["checks"]["production_r2_binding_metadata"]["status"] = summarize_binding_statuses(
+    item["status"] for item in report["checks"]["production_r2_binding_metadata"]["workers"].values()
+)
 
 # Determine secret presence only from ordinary Worker settings binding
 # metadata, reduced through the explicit name/type allowlist. If metadata does
@@ -470,13 +487,7 @@ for worker_name in worker_names:
     cache_data = settings_result_data.get("cache_options")
     cache_enabled = cache_data.get("enabled") if isinstance(cache_data, dict) and isinstance(cache_data.get("enabled"), bool) else None
     cross_version = cache_data.get("cross_version_cache") if isinstance(cache_data, dict) and isinstance(cache_data.get("cross_version_cache"), bool) else None
-    active_metadata = worker_check.get("active_version_metadata", {})
-    active_metadata = active_metadata if isinstance(active_metadata, dict) else {}
-    active_cache_data = active_metadata.get("cache_options")
-    active_cache_enabled = active_cache_data.get("enabled") if isinstance(active_cache_data, dict) and isinstance(active_cache_data.get("enabled"), bool) else None
-    active_cross_version = active_cache_data.get("cross_version_cache") if isinstance(active_cache_data, dict) and isinstance(active_cache_data.get("cross_version_cache"), bool) else None
-    entrypoint_cache = active_metadata.get("entrypoints")
-    entrypoint_cache = entrypoint_cache if isinstance(entrypoint_cache, list) else []
+    cache_summary = cache_summaries.get(worker_name, summarize_worker_cache(cache_data, []))
     report["checks"][worker_key]["ingress_status"] = {
         "workers_dev": "enabled" if worker_enabled is True else ("disabled" if worker_enabled is False else "UNVERIFIED"),
         "preview_urls": "enabled" if previews_enabled is True else ("disabled" if previews_enabled is False else "UNVERIFIED"),
@@ -485,13 +496,13 @@ for worker_name in worker_names:
         "evidence": "Worker subdomain metadata only; deployment URL reachability is not enumerated by the allowlisted endpoints",
     }
     report["checks"][worker_key]["workers_cache"] = {
-        "status": "verified_from_worker_settings" if cache_enabled is not None else ("verified_from_active_version_metadata" if active_cache_enabled is not None else "UNVERIFIED"),
+        "status": cache_summary["status"],
+        "disabled_verified": cache_summary["disabled_verified"],
         "settings_cache_options": {"enabled": cache_enabled, "cross_version_cache": cross_version},
-        "active_version_cache_options": {"enabled": active_cache_enabled, "cross_version_cache": active_cross_version},
-        "enabled": cache_enabled if cache_enabled is not None else active_cache_enabled,
-        "cross_version_cache": cross_version if cross_version is not None else active_cross_version,
-        "entrypoints": entrypoint_cache,
-        "reason": None if (cache_enabled is not None or active_cache_enabled is not None) else "existing Worker settings and active version metadata did not safely expose cache_options.enabled",
+        "active_versions": cache_summary["active_versions"],
+        "entrypoints": cache_summary["effective_entrypoints"],
+        "effective_enabled": True if cache_summary["status"] == "enabled" else (False if cache_summary["status"] == "disabled" else None),
+        "reason": cache_summary["reason"],
     }
 
 stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")

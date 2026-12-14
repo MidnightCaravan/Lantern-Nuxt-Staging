@@ -1,0 +1,243 @@
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { describe, expect, it } from 'vitest'
+
+const MODULE_PATH = path.resolve(process.cwd(), 'scripts/b1_preflight_cache.py')
+const SCRIPT_PATH = path.resolve(process.cwd(), 'scripts/b1-cloudflare-readonly-preflight.sh')
+
+function runPython<T>(body: string, payload: unknown): T {
+  const code = `
+import importlib.util, json, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("b1_preflight_cache", ${JSON.stringify(MODULE_PATH)})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+payload = json.loads(${JSON.stringify(JSON.stringify(payload))})
+result = (${body})
+print(json.dumps(result))
+`
+  const output = execFileSync('python3', ['-c', code], { encoding: 'utf8' })
+  return JSON.parse(output) as T
+}
+
+interface CacheSummary {
+  status: string
+  disabled_verified: boolean
+  effective_entrypoints: Array<{
+    entrypoint: string | null
+    effective_enabled: boolean | null
+    source: string
+    status: string
+    override_enabled: boolean | null
+  }>
+  active_versions: Array<{ version_id: string; metadata_status: string }>
+  unverified_active_versions: string[]
+  reason: string
+}
+
+function summarizeCache(settingsCache: unknown, activeVersions: unknown[]) {
+  return runPython<CacheSummary>(
+    'module.summarize_worker_cache(payload["settings"], payload["activeVersions"])',
+    { settings: settingsCache, activeVersions },
+  )
+}
+
+function version(versionId: string, metadata: unknown) {
+  return { version_id: versionId, percentage: 100, metadata }
+}
+
+describe('B1 preflight Workers Cache evaluation', () => {
+  it('reports disabled only when every active version and entrypoint is verified disabled', () => {
+    const result = summarizeCache({ enabled: false }, [
+      version('v1', {
+        cache_options: { enabled: false },
+        exports: { fetch: {}, queue: { cache: { enabled: false } } },
+      }),
+    ])
+
+    expect(result.status).toBe('disabled')
+    expect(result.disabled_verified).toBe(true)
+    expect(result.effective_entrypoints).toEqual([
+      expect.objectContaining({ entrypoint: 'fetch', effective_enabled: false, source: 'version_global', status: 'disabled' }),
+      expect.objectContaining({ entrypoint: 'queue', effective_enabled: false, source: 'entrypoint_override', status: 'disabled' }),
+    ])
+  })
+
+  it('evaluates every active version, not only the first', () => {
+    const result = summarizeCache({ enabled: false }, [
+      version('v1', { cache_options: { enabled: false }, exports: { fetch: {} } }),
+      version('v2', { cache_options: { enabled: true }, exports: { fetch: {} } }),
+    ])
+
+    expect(result.status).toBe('enabled')
+    expect(result.disabled_verified).toBe(false)
+    expect(result.effective_entrypoints).toEqual([
+      expect.objectContaining({ entrypoint: 'fetch', effective_enabled: false, source: 'version_global' }),
+      expect.objectContaining({ entrypoint: 'fetch', effective_enabled: true, source: 'version_global' }),
+    ])
+  })
+
+  it('stays UNVERIFIED when any active version metadata is unavailable', () => {
+    const result = summarizeCache({ enabled: false }, [
+      version('v1', { cache_options: { enabled: false }, exports: { fetch: {} } }),
+      version('v2', null),
+    ])
+
+    expect(result.status).toBe('UNVERIFIED')
+    expect(result.disabled_verified).toBe(false)
+    expect(result.unverified_active_versions).toEqual(['v2'])
+  })
+
+  it('honors an explicit entrypoint override that re-enables cache over a global false', () => {
+    const result = summarizeCache({ enabled: false }, [
+      version('v1', {
+        cache_options: { enabled: false },
+        exports: {
+          fetch: { cache: { enabled: true } },
+          assets: {},
+        },
+      }),
+    ])
+
+    expect(result.status).toBe('enabled')
+    expect(result.disabled_verified).toBe(false)
+    expect(result.effective_entrypoints).toEqual([
+      expect.objectContaining({
+        entrypoint: 'fetch',
+        override_enabled: true,
+        effective_enabled: true,
+        source: 'entrypoint_override',
+        status: 'enabled',
+      }),
+      expect.objectContaining({
+        entrypoint: 'assets',
+        override_enabled: null,
+        effective_enabled: false,
+        source: 'version_global',
+        status: 'disabled',
+      }),
+    ])
+  })
+
+  it('reports disabled when a global true is overridden to false for every entrypoint', () => {
+    const result = summarizeCache({ enabled: true }, [
+      version('v1', {
+        cache_options: { enabled: true },
+        exports: {
+          fetch: { cache: { enabled: false } },
+          queue: { cache: { enabled: false } },
+        },
+      }),
+    ])
+
+    expect(result.status).toBe('disabled')
+    expect(result.disabled_verified).toBe(true)
+  })
+
+  it('lets version-level global cache state take precedence over worker settings', () => {
+    const result = summarizeCache({ enabled: true }, [
+      version('v1', { cache_options: { enabled: false }, exports: { fetch: {} } }),
+    ])
+
+    expect(result.status).toBe('disabled')
+    expect(result.effective_entrypoints[0]).toEqual(expect.objectContaining({
+      effective_enabled: false,
+      source: 'version_global',
+    }))
+  })
+
+  it('does not infer disabled or enabled when cache metadata is absent', () => {
+    const missingGlobal = summarizeCache(null, [
+      version('v1', { exports: { fetch: {} } }),
+    ])
+    expect(missingGlobal.status).toBe('UNVERIFIED')
+    expect(missingGlobal.disabled_verified).toBe(false)
+
+    const noActiveVersions = summarizeCache({ enabled: false }, [])
+    expect(noActiveVersions.status).toBe('UNVERIFIED')
+    expect(noActiveVersions.disabled_verified).toBe(false)
+  })
+})
+
+describe('B1 preflight binding verification', () => {
+  const EXPECTED_D1_ID = 'bf50e1be-81d7-4cd1-b082-8aa03a784860'
+
+  function checkD1(bindings: unknown) {
+    return runPython<{
+      status: string
+      identifier_matches_other_name: boolean
+    }>('module.binding_status(payload["bindings"], "d1", "lantern_db", ["database_id", "id"], payload["id"])', {
+      bindings,
+      id: EXPECTED_D1_ID,
+    })
+  }
+
+  it('verifies only the exact binding name and expected database identifier', () => {
+    expect(checkD1([{ name: 'lantern_db', type: 'd1', database_id: EXPECTED_D1_ID }]).status).toBe('verified')
+  })
+
+  it('reports mismatches for a wrong database identifier under the expected name', () => {
+    expect(checkD1([{ name: 'lantern_db', type: 'd1', database_id: 'wrong-database-id' }]).status).toBe('mismatch')
+  })
+
+  it('reports mismatches for the expected database identifier under a different name', () => {
+    const result = checkD1([{ name: 'other_db', type: 'd1', database_id: EXPECTED_D1_ID }])
+    expect(result.status).toBe('mismatch')
+    expect(result.identifier_matches_other_name).toBe(true)
+  })
+
+  it('distinguishes an absent binding from missing metadata', () => {
+    expect(checkD1([]).status).toBe('absent')
+    expect(checkD1(null).status).toBe('UNVERIFIED')
+  })
+
+  it('requires the exact R2 binding name and expected bucket', () => {
+    const check = (bindings: unknown) => runPython<{ status: string }>(
+      'module.binding_status(payload["bindings"], "r2_bucket", "lantern_media", ["bucket_name"], "lantern-media")',
+      { bindings },
+    )
+
+    expect(check([{ name: 'lantern_media', type: 'r2_bucket', bucket_name: 'lantern-media' }]).status).toBe('verified')
+    expect(check([{ name: 'lantern_media', type: 'r2_bucket', bucket_name: 'other-bucket' }]).status).toBe('mismatch')
+    expect(check([{ name: 'other_binding', type: 'r2_bucket', bucket_name: 'lantern-media' }]).status).toBe('mismatch')
+    expect(check([]).status).toBe('absent')
+  })
+
+  it('never upgrades a mismatch when aggregating worker statuses', () => {
+    const aggregate = (statuses: string[]) => runPython<string>(
+      'module.summarize_binding_statuses(payload)',
+      statuses,
+    )
+
+    expect(aggregate(['verified', 'verified'])).toBe('verified')
+    expect(aggregate(['verified', 'mismatch'])).toBe('mismatch')
+    expect(aggregate(['verified', 'absent'])).toBe('absent')
+    expect(aggregate(['verified', 'UNVERIFIED'])).toBe('UNVERIFIED')
+    expect(aggregate([])).toBe('UNVERIFIED')
+  })
+})
+
+describe('B1 preflight script structure', () => {
+  it('imports the shared evaluator and keeps the GET-only metadata allowlist', () => {
+    const script = readFileSync(SCRIPT_PATH, 'utf8')
+    expect(script).toContain('from b1_preflight_cache import')
+    expect(script).toContain('summarize_worker_cache(')
+    expect(script).toContain('binding_status(')
+    expect(script).toContain('summarize_binding_statuses(')
+    expect(script).not.toContain('verified_from_worker_settings')
+    expect(script).not.toContain('/d1/database/')
+    expect(script).not.toContain('/r2/buckets/lantern-media/objects')
+    expect(script).not.toContain('/secrets')
+
+    const embedded = script.split("python3 - <<'PY'")[1].split('\nPY')[0]
+    const methods = embedded.match(/method="[A-Z]+"/g) ?? []
+    expect(methods.length).toBeGreaterThan(0)
+    expect(methods.every((method) => method === 'method="GET"')).toBe(true)
+
+    execFileSync('python3', ['-c', 'import ast, sys; ast.parse(sys.stdin.read())'], {
+      input: embedded,
+      encoding: 'utf8',
+    })
+  })
+})
