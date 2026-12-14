@@ -15,8 +15,12 @@ const IMAGE_BYTES = 'image-bytes'
 function setup() {
   const bucket = createFakeR2()
   const origin = createFlaskMediaOrigin(bucket)
+  const db = createFakeD1({ works: [
+    { id: 10, creator_id: 7, title: 'Image', description: '', type: 'Novel', status: 'published', cover: `/media/${IMAGE_KEY}`, video_path: null },
+    { id: 11, creator_id: 7, title: 'Video', description: '', type: 'Video', status: 'published', cover: null, video_path: `/media/${VIDEO_KEY}` },
+  ] })
   const env = {
-    ...testEnv(createFakeD1(), createFakeD1(), createFakeR2(), bucket),
+    ...testEnv(db, createFakeD1(), createFakeR2(), bucket),
     LANTERN_MEDIA_ORIGIN: origin,
   }
   return { bucket, origin, env }
@@ -146,7 +150,9 @@ describe('A1 media-origin proxy', () => {
     })
     const originCalls: string[] = []
     const env = {
-      ...testEnv(createFakeD1(), createFakeD1(), createFakeR2(), createFakeR2()),
+      ...testEnv(createFakeD1({ works: [
+        { id: 11, creator_id: 7, title: 'Video', description: '', type: 'Video', status: 'published', cover: null, video_path: `/media/${VIDEO_KEY}` },
+      ] }), createFakeD1(), createFakeR2(), createFakeR2()),
       LANTERN_MEDIA_ORIGIN: {
         fetch: async (request: Request) => {
           originCalls.push(request.url)
@@ -180,7 +186,7 @@ describe('A1 media-origin proxy', () => {
       title: 'Work',
       description: '',
       type: 'Video',
-      status: 'published',
+      status: 'draft',
       video_path: `/media/${VIDEO_KEY}`,
       cover: `/media/${IMAGE_KEY}`,
       updated_at: '2026-01-01T00:00:00.000Z',

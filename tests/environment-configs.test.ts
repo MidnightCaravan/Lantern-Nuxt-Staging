@@ -75,6 +75,7 @@ describe('production and rehearsal Worker configurations', () => {
     const rehearsal = await load(REHEARSAL_CONFIG)
 
     expect(production.config.name).toBe('lantern')
+    expect(production.config.cache).toEqual({ enabled: false })
     expect(rehearsal.config.name).toBe('lantern-nuxt-rehearsal')
     expect(production.config.workers_dev).toBe(true)
     expect(rehearsal.config.workers_dev).toBe(true)

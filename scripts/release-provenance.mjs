@@ -350,6 +350,41 @@ function forbiddenIdentifierProblems(label, source, config) {
 }
 
 /**
+ * Cache options documented by the Wrangler 4.162.0 config schema
+ * (`definitions.CacheOptions`). Anything else in a `cache` block is rejected
+ * rather than silently forwarded to a deployment.
+ */
+const CACHE_OPTION_KEYS = new Set(['enabled', 'cross_version_cache'])
+
+/**
+ * Validates the `cache` block for the two privacy-release configurations.
+ * The block must be present, `enabled` must be a boolean fixed to `false`, and
+ * only documented nested options are accepted.
+ */
+function cacheOptionProblems(label, config) {
+  const cache = config.cache
+  if (cache === undefined) {
+    return [`${label}: cache must remain present with enabled: false for the media privacy release`]
+  }
+  if (cache === null || typeof cache !== 'object' || Array.isArray(cache)) {
+    return [`${label}: cache must be an object`]
+  }
+  const problems = []
+  for (const key of Object.keys(cache)) {
+    if (!CACHE_OPTION_KEYS.has(key)) problems.push(`${label}: unexpected cache option ${key}`)
+  }
+  if (typeof cache.enabled !== 'boolean') {
+    problems.push(`${label}: cache.enabled must be a boolean`)
+  } else if (cache.enabled !== false) {
+    problems.push(`${label}: cache.enabled must be false for the media privacy release`)
+  }
+  if (cache.cross_version_cache !== undefined && typeof cache.cross_version_cache !== 'boolean') {
+    problems.push(`${label}: cache.cross_version_cache must be a boolean when present`)
+  }
+  return problems
+}
+
+/**
  * Validates the owner-approved A1 production shape. The Nuxt Worker replaces
  * the existing `lantern` Worker, keeps workers.dev serving the canonical host,
  * and reaches the private Flask media Worker through a Service Binding.
@@ -383,6 +418,7 @@ export function validateProductionConfig(root, options = {}) {
     'name',
     'workers_dev',
     'preview_urls',
+    'cache',
     'main',
     'compatibility_date',
     'assets',
@@ -396,6 +432,7 @@ export function validateProductionConfig(root, options = {}) {
   for (const key of Object.keys(config)) {
     if (!productionAllowedKeys.has(key)) problems.push(`production config: unexpected key ${key}`)
   }
+  problems.push(...cacheOptionProblems('production config', config))
   if (config.name !== APPROVED_PRODUCTION_WORKER) {
     problems.push(`production config: Worker name must be the approved A1 name ${APPROVED_PRODUCTION_WORKER}`)
   }
@@ -500,11 +537,13 @@ export function validateProductionConfig(root, options = {}) {
     'compatibility_flags',
     'workers_dev',
     'preview_urls',
+    'cache',
     'r2_buckets',
   ])
   for (const key of Object.keys(mediaConfig)) {
     if (!allowedKeys.has(key)) problems.push(`media config: unexpected key ${key}`)
   }
+  problems.push(...cacheOptionProblems('media config', mediaConfig))
   problems.push(...forbiddenIdentifierProblems('media config', mediaSource, mediaConfig))
   for (const forbidden of [
     PRODUCTION_D1_DATABASE_ID,

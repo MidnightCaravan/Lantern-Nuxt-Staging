@@ -207,4 +207,48 @@ describe('release architecture validation', () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  it('accepts the disabled cache block in both release configs and rejects malformed cache settings', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'lantern-a1-cache-test-'))
+    try {
+      writeApprovedA1Configs(root)
+      expect(validateProductionConfig(root)).toEqual([])
+
+      const releasePath = path.join(root, 'wrangler.release.jsonc')
+      const mediaPath = path.join(root, 'wrangler.media-release.jsonc')
+      const releaseConfig = JSON.parse(readFileSync(releasePath, 'utf8'))
+      const mediaConfig = JSON.parse(readFileSync(mediaPath, 'utf8'))
+
+      const expectProblem = (
+        target: 'production' | 'media',
+        mutate: (config: any) => void,
+        expected: string,
+      ) => {
+        const file = target === 'production' ? releasePath : mediaPath
+        const config = JSON.parse(readFileSync(file, 'utf8'))
+        mutate(config)
+        writeJson(file, config)
+        const problems = validateProductionConfig(root)
+        expect(problems.some((item: string) => item.includes(expected))).toBe(true)
+        writeJson(file, target === 'production' ? releaseConfig : mediaConfig)
+      }
+
+      expectProblem('production', (config) => { config.cache.enabled = true }, 'production config: cache.enabled must be false')
+      expectProblem('production', (config) => { config.cache.enabled = 'no' }, 'production config: cache.enabled must be a boolean')
+      expectProblem('production', (config) => { config.cache.mode = 'bypass' }, 'production config: unexpected cache option mode')
+      expectProblem('production', (config) => { delete config.cache }, 'production config: cache must remain present')
+      expectProblem('production', (config) => { config.cache = [] }, 'production config: cache must be an object')
+
+      expectProblem('media', (config) => { config.cache.enabled = true }, 'media config: cache.enabled must be false')
+      expectProblem('media', (config) => { delete config.cache }, 'media config: cache must remain present')
+      expectProblem('media', (config) => { config.cache.purge = true }, 'media config: unexpected cache option purge')
+
+      const releaseWithOptional = JSON.parse(readFileSync(releasePath, 'utf8'))
+      releaseWithOptional.cache.cross_version_cache = false
+      writeJson(releasePath, releaseWithOptional)
+      expect(validateProductionConfig(root)).toEqual([])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })

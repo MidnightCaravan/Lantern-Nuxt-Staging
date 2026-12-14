@@ -11,6 +11,16 @@ const MEDIA_PROJECT_CONFIG = `${MEDIA_PROJECT_DIR}/wrangler.jsonc`
 const MEDIA_PYPROJECT = `${MEDIA_PROJECT_DIR}/pyproject.toml`
 const MEDIA_PYLOCK = `${MEDIA_PROJECT_DIR}/pylock.toml`
 
+function enabledCacheOverrides(value: unknown, path = '$'): string[] {
+  if (!value || typeof value !== 'object') return []
+  const record = value as Record<string, unknown>
+  const found = record.cache && typeof record.cache === 'object'
+    && (record.cache as Record<string, unknown>).enabled === true
+    ? [`${path}.cache.enabled`]
+    : []
+  return [...found, ...Object.entries(record).flatMap(([key, child]) => enabledCacheOverrides(child, `${path}.${key}`))]
+}
+
 const STAGING_DB_ID = '5ce6be03-45c1-465e-a461-20e40148404e'
 const STAGING_BUCKET = 'lantern-staging-media'
 const PRODUCTION_DB_ID = 'bf50e1be-81d7-4cd1-b082-8aa03a784860'
@@ -35,6 +45,8 @@ describe('A1 production media Worker', () => {
     expect(config.compatibility_flags).toEqual(['python_workers'])
     expect(config.workers_dev).toBe(false)
     expect(config.preview_urls).toBe(false)
+    expect(config.cache).toEqual({ enabled: false })
+    expect(enabledCacheOverrides(config)).toEqual([])
     expect(config.routes).toBeUndefined()
     expect(config.route).toBeUndefined()
     expect(config.domains).toBeUndefined()
@@ -59,6 +71,7 @@ describe('A1 production media Worker', () => {
       'compatibility_flags',
       'workers_dev',
       'preview_urls',
+      'cache',
       'r2_buckets',
     ])
     for (const key of Object.keys(config)) {
@@ -101,6 +114,90 @@ describe('A1 production media Worker', () => {
       service: 'lantern-media',
     }])
     expect(mediaConfig.name).toBe(releaseConfig.services[0].service)
+  })
+
+  it('explicitly disables Workers Cache for both production Workers without environment or entrypoint re-enablement', async () => {
+    const releaseConfig = parseJsonc(await read(RELEASE_CONFIG))
+    const mediaConfig = parseJsonc(await read(MEDIA_RELEASE_CONFIG))
+
+    expect(releaseConfig.cache).toEqual({ enabled: false })
+    expect(mediaConfig.cache).toEqual({ enabled: false })
+    expect(enabledCacheOverrides(releaseConfig)).toEqual([])
+    expect(enabledCacheOverrides(mediaConfig)).toEqual([])
+    expect(releaseConfig.env).toBeUndefined()
+    expect(mediaConfig.env).toBeUndefined()
+    expect(releaseConfig.exports).toBeUndefined()
+    expect(mediaConfig.exports).toBeUndefined()
+
+    const wranglerPackage = JSON.parse(await readFile(path.resolve(process.cwd(), 'node_modules/wrangler/package.json'), 'utf8'))
+    const wranglerSchema = JSON.parse(await readFile(path.resolve(process.cwd(), 'node_modules/wrangler/config-schema.json'), 'utf8'))
+    expect(wranglerPackage.version).toBe('4.162.0')
+    expect(wranglerSchema.definitions.RawConfig.properties.cache.$ref).toBe('#/definitions/CacheOptions')
+    expect(wranglerSchema.definitions.RawEnvironment.properties.cache.$ref).toBe('#/definitions/CacheOptions')
+    expect(wranglerSchema.definitions.CacheOptions.properties.enabled.type).toBe('boolean')
+    expect(wranglerSchema.definitions.CacheOptions.required).toContain('enabled')
+  })
+
+  it('reports cache and ingress evidence limits without widening the Cloudflare preflight allowlist', async () => {
+    const script = await read('scripts/b1-cloudflare-readonly-preflight.sh')
+    expect(script).toContain('worker_routes_for_supplied_zone')
+    expect(script).toContain('matching_routes_status')
+    expect(script).toContain('worker_custom_domains')
+    expect(script).toContain('workers_cache')
+    expect(script).toContain('deployment_urls')
+    expect(script).toContain('production_r2_public_access')
+    expect(script).toContain('other_account_zones_are_UNVERIFIED')
+    expect(script).toContain('status": "UNVERIFIED"')
+    expect(script).not.toContain('/workers/scripts/lantern/secrets')
+    expect(script).not.toContain('/d1/database/')
+    expect(script).not.toContain('/r2/buckets/lantern-media/objects')
+  })
+
+  it('inspects only the metadata-only version list and keeps GET-only, UNVERIFIED semantics', async () => {
+    const script = await read('scripts/b1-cloudflare-readonly-preflight.sh')
+    const embedded = script.split("python3 - <<'PY'")[1] ?? ''
+
+    // Version metadata comes from the list endpoint that accepts Workers
+    // Metadata Read-Only; the per-version detail endpoint is excluded because
+    // it requires Workers Content Read-Only and can return module code.
+    expect(embedded).toContain('/versions?per_page=100')
+    expect(embedded).not.toContain('versions/{version_id}')
+    expect(embedded).not.toContain('versions/[A-Za-z0-9-]+')
+    expect(embedded).not.toContain('include=modules')
+
+    // Workers Cache is read from the documented metadata fields only.
+    expect(embedded).toContain('cache_options')
+    expect(embedded).toContain('cross_version_cache')
+    expect(embedded).toContain('exports')
+
+    // Zone checks are optional and explicitly not applicable when no zone is
+    // supplied; the workers.dev-only release template does not need them.
+    expect(embedded).toContain('not_applicable')
+    expect(embedded).toContain('optional')
+    expect(embedded).toContain('other_account_zones_are_UNVERIFIED')
+
+    // Every request remains GET-only.
+    const methods = embedded.match(/method="[A-Z]+"/g) ?? []
+    expect(methods.length).toBeGreaterThan(0)
+    expect(methods.every((method) => method === 'method="GET"')).toBe(true)
+
+    // Unavailable metadata is never reported as NOT FOUND.
+    expect(script.toUpperCase()).not.toContain('NOT FOUND')
+
+    // No D1 content, R2 object, or secret endpoint is reachable.
+    expect(embedded).not.toContain('/d1/database/')
+    expect(embedded).not.toContain('/r2/buckets/lantern-media/objects')
+    expect(embedded).not.toContain('/secrets')
+  })
+
+  it('does not declare a direct public ingress for the key-only media Worker', async () => {
+    const config = parseJsonc(await read(MEDIA_RELEASE_CONFIG))
+    expect(config.workers_dev).toBe(false)
+    expect(config.preview_urls).toBe(false)
+    expect(config.routes).toBeUndefined()
+    expect(config.route).toBeUndefined()
+    expect(config.domains).toBeUndefined()
+    expect(config.triggers).toBeUndefined()
   })
 
   it('pins the supported PyWrangler packaging and bundles the runtime SDK', async () => {

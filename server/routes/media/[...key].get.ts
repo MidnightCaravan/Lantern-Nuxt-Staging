@@ -14,7 +14,7 @@ function requestHeaderCount(event: any): number {
 import {
   getConfiguredPublicReadDatabase,
   getLanternDatabaseForSession,
-  getLanternStagingDatabase,
+  getLanternPublicDatabase,
 } from '../../utils/lantern-public'
 import { getLanternSessionIdentity } from '../../utils/lantern-auth'
 import { studioEnv } from '../../utils/lantern-studio'
@@ -50,48 +50,55 @@ function buildMediaOriginRequest(event: any, rawKey: string): Request {
 
 export default defineEventHandler(async (event) => {
   const rawKey = String(getRouterParam(event, 'key') ?? '')
-  const key = rawKey.replace(/^\/+/, '')
-  if (!key || key.split('/').some((part) => !part || part === '.' || part === '..' || part.includes('\\'))) throw createError({ statusCode: 404, statusMessage: 'Media not found.' })
+  const key = rawKey
+  // Upload producers use URL-safe key characters. Reject encoded or normalized
+  // aliases so authorization and the downstream object path remain identical.
+  if (!key || key.startsWith('/') || key.includes('%') || key.split('/').some((part) => !part || part === '.' || part === '..' || part.includes('\\'))) throw createError({ statusCode: 404, statusMessage: 'Media not found.' })
+  if (event?.request instanceof Request) {
+    try {
+      const pathname = new URL(event.request.url).pathname
+      if (pathname.startsWith('/media/') && pathname !== `/media/${key}`) throw createError({ statusCode: 404, statusMessage: 'Media not found.' })
+    } catch (error) {
+      if ((error as any)?.statusCode === 404) throw error
+      throw createError({ statusCode: 404, statusMessage: 'Media not found.' })
+    }
+  }
   const extension = key.includes('.') ? key.slice(key.lastIndexOf('.') + 1).toLowerCase() : ''
   const contentType = TYPES[extension] || 'application/octet-stream'
   const identity = await getLanternSessionIdentity(event)
   const env = studioEnv(event)
-  let bucket: any = env.lantern_media
-  let stagingObject = false
-  // Staging objects are only served to the account that owns a staging reference.
-  if (identity?.database === 'staging' && env.lantern_staging_media) {
-    const db = getLanternDatabaseForSession(event, 'staging')
-    const ref = await db.prepare(`
-      SELECT 1 AS found FROM works WHERE (creator_id = ? OR status = 'published') AND (
-        cover = ? OR cover = ? OR video_path = ? OR video_path = ?
-      ) LIMIT 1
-    `).bind(Number(identity.userId), `/media/${key}`, key, `/media/${key}`, key).first<any>()
-    const page = await db.prepare(`
-      SELECT 1 AS found FROM comic_pages p JOIN comic_episodes e ON e.id = p.episode_id JOIN works w ON w.id = e.work_id
-      WHERE (w.creator_id = ? OR (w.status = 'published' AND e.status = 'published')) AND p.image_path = ? LIMIT 1
-    `).bind(Number(identity.userId), key).first<any>()
-    if (ref || page) { bucket = env.lantern_staging_media; stagingObject = true }
-  }
+  // Bind each request to exactly one content database. A session issued for
+  // staging can never authorize a production reference (or vice versa).
+  const databaseName = identity?.database ?? getConfiguredPublicReadDatabase(event)
+  const db = identity
+    ? getLanternDatabaseForSession(event, identity.database)
+    : getLanternPublicDatabase(event, databaseName)
+  const storedPaths = [`${key}`, `/media/${key}`]
+  const works = await db.prepare(`
+    SELECT creator_id, status FROM works
+    WHERE cover IN (?, ?) OR video_path IN (?, ?)
+  `).bind(...storedPaths, ...storedPaths).all<any>()
+  const pages = await db.prepare(`
+    SELECT w.creator_id, w.status AS work_status, e.status AS episode_status
+    FROM comic_pages p
+    JOIN comic_episodes e ON e.id = p.episode_id
+    JOIN works w ON w.id = e.work_id
+    WHERE p.image_path IN (?, ?)
+  `).bind(...storedPaths).all<any>()
 
-  // A staging deployment serves published staging media anonymously. The key
-  // must still be referenced by a published staging work or comic page, so a
-  // guessed key cannot read arbitrary objects from the staging bucket.
-  if (!stagingObject && identity?.database !== 'production'
-    && getConfiguredPublicReadDatabase(event) === 'staging' && env.lantern_staging_media) {
-    const db = getLanternStagingDatabase(event)
-    const ref = await db.prepare(`
-      SELECT 1 AS found FROM works WHERE status = 'published' AND (
-        cover = ? OR cover = ? OR video_path = ? OR video_path = ?
-      ) LIMIT 1
-    `).bind(`/media/${key}`, key, `/media/${key}`, key).first<any>()
-    const page = await db.prepare(`
-      SELECT 1 AS found FROM comic_pages p
-      JOIN comic_episodes e ON e.id = p.episode_id
-      JOIN works w ON w.id = e.work_id
-      WHERE w.status = 'published' AND e.status = 'published' AND p.image_path = ? LIMIT 1
-    `).bind(key).first<any>()
-    if (ref || page) { bucket = env.lantern_staging_media; stagingObject = true }
-  }
+  const workRefs = works.results ?? []
+  const pageRefs = pages.results ?? []
+  const isPublic = workRefs.some((ref: any) => ref.status === 'published')
+    || pageRefs.some((ref: any) => ref.work_status === 'published' && ref.episode_status === 'published')
+  const allRefs = [...workRefs, ...pageRefs]
+  const ownerIds = allRefs.map((ref: any) => Number(ref.creator_id))
+  const uniqueOwnerIds = new Set(ownerIds)
+  const hasInvalidOwner = ownerIds.some((id: number) => !Number.isSafeInteger(id) || id <= 0)
+  const isOwner = !!identity && !hasInvalidOwner && uniqueOwnerIds.size === 1 && uniqueOwnerIds.has(identity.userId)
+  if (!isPublic && !isOwner) throw createError({ statusCode: 404, statusMessage: 'Media not found.' })
+  const isPrivateResponse = !isPublic
+  const stagingObject = databaseName === 'staging'
+  let bucket: any = stagingObject ? env.lantern_staging_media : env.lantern_media
 
   // A1 production-style media path. When the Service Binding is present,
   // production media is answered verbatim by the Flask media origin: status,
@@ -99,7 +106,13 @@ export default defineEventHandler(async (event) => {
   // Staging-preview objects keep their existing local R2 behavior above/below.
   // If no binding is configured, the previous direct-R2 behavior is preserved.
   if (!stagingObject && env.LANTERN_MEDIA_ORIGIN && typeof env.LANTERN_MEDIA_ORIGIN.fetch === 'function') {
-    return await env.LANTERN_MEDIA_ORIGIN.fetch(buildMediaOriginRequest(event, rawKey))
+    const response = await env.LANTERN_MEDIA_ORIGIN.fetch(buildMediaOriginRequest(event, rawKey), { cache: 'no-store' })
+    if (!isPrivateResponse) return response
+    // The Flask media Worker always emits public caching. An authorized draft
+    // response must override that policy before it leaves the Nuxt gate.
+    const headers = new Headers(response.headers)
+    headers.set('Cache-Control', 'private, no-store')
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
   }
 
   if (!bucket) throw createError({ statusCode: 503, statusMessage: 'Media storage is not available.' })
@@ -146,7 +159,7 @@ export default defineEventHandler(async (event) => {
   // The Flask Worker always derives the response type from the object key
   // (worker.py:1058-1071), not from R2 metadata.
   setResponseHeader(event, 'Content-Type', contentType)
-  setResponseHeader(event, 'Cache-Control', stagingObject ? 'private, no-store' : 'public, max-age=31536000')
+  setResponseHeader(event, 'Cache-Control', isPrivateResponse ? 'private, no-store' : 'public, max-age=31536000')
   if (contentType.startsWith('video/')) setResponseHeader(event, 'Accept-Ranges', 'bytes')
   return object.body
 })
