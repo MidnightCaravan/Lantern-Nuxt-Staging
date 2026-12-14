@@ -141,10 +141,10 @@ async function submitLogin() {
         <div class="form-group">
           <label for="database">Account environment</label>
           <select id="database" v-model="database" name="database">
-            <option value="production">Production — live account (read-only here)</option>
+            <option value="production">Production — live account (sign-in disabled here)</option>
             <option value="staging">Staging — editable testing copy</option>
           </select>
-          <p class="auth-note">Choose Staging when testing edits. Production remains unchanged.</p>
+          <p class="auth-note">Staging accepts sign-in and edits. Live Production accounts stay read-only and cannot sign in on this staging build; Production data is unchanged.</p>
         </div>
 
         <button type="submit" class="button button-gold button-full" :disabled="pending || !csrfToken || !configResolved">
@@ -158,7 +158,7 @@ async function submitLogin() {
       <p class="auth-footer">
         Don't have an account? <NuxtLink to="/register">Join Lantern</NuxtLink>
       </p>
-      <p class="auth-note">Use the same account and password. Choose which database to access above.</p>
+      <p class="auth-note">Use the same account and password. This staging build only accepts Staging sign-in above.</p>
     </div>
   </section>
 </template>

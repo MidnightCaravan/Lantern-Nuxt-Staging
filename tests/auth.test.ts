@@ -178,7 +178,7 @@ describe('POST /api/auth/login', () => {
       body,
     })
     expect(blocked.status).toBe(409)
-    expect(blocked.json.statusMessage).toBe('Production accounts are read-only in this Nuxt staging build.')
+    expect(blocked.json.statusMessage).toBe('Production sign-in is disabled in this Nuxt staging build.')
     expect(production.state.rateLimits).toEqual([])
     expect(staging.state.rateLimits).toEqual([])
 

@@ -260,7 +260,7 @@ const WRITE_CASES: WriteCase[] = [
     name: 'POST /api/auth/login',
     handler: loginHandler,
     body: withCsrf({ email: 'owner@example.com', password: 'correct horse battery staple' }),
-    expectedMessage: 'Production accounts are read-only in this Nuxt staging build.',
+    expectedMessage: 'Production sign-in is disabled in this Nuxt staging build.',
   },
   {
     name: 'POST /api/auth/verify',
@@ -361,7 +361,7 @@ describe('production write guard', () => {
     expectBlocked(() => getAnonymousMutationTarget(event), DEFAULT_DISABLED_MESSAGE)
     expectBlocked(
       () => getLoginMutationDatabase(event, undefined),
-      'Production accounts are read-only in this Nuxt staging build.',
+      'Production sign-in is disabled in this Nuxt staging build.',
     )
 
     expectNoDatabaseCalls(productionDb)

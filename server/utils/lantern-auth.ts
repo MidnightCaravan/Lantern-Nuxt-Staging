@@ -16,7 +16,6 @@ import {
 
 const SESSION_COOKIE = 'lantern_nuxt_session'
 const CSRF_COOKIE = 'lantern_nuxt_csrf'
-const CSRF_SECONDS = 2 * 60 * 60
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
@@ -64,17 +63,47 @@ function secureCookie(event: any): boolean {
   return getRequestURL(event).protocol === 'https:'
 }
 
+/**
+ * Return every value the browser sent for the CSRF cookie.
+ *
+ * Browsers may send the same cookie name more than once: one value per
+ * (domain, path) pair. A cookie left behind at a deeper path (for example by an
+ * older deployment) is sent first, and h3 1.15's `getCookie` keeps only that
+ * first occurrence, so a stale duplicate used to shadow the current token and
+ * fail with "CSRF token missing or invalid." even though the page held a valid
+ * token. A single-cookie HTTP client such as Python's cookiejar cannot expose
+ * this, which is why the defect only appeared in a browser.
+ */
+function getCsrfCookieValues(event: any): string[] {
+  const header = getHeader(event, 'cookie') ?? ''
+  const values: string[] = []
+  for (const part of header.split(';')) {
+    const separator = part.indexOf('=')
+    if (separator === -1) continue
+    if (part.slice(0, separator).trim() !== CSRF_COOKIE) continue
+    const raw = part.slice(separator + 1).trim()
+    try {
+      values.push(decodeURIComponent(raw))
+    } catch {
+      values.push(raw)
+    }
+  }
+  return values
+}
+
 export function createCsrfCookie(event: any): string {
-  const current = getCookie(event, CSRF_COOKIE)
-  const token = current && current.length >= 32
-    ? current
-    : toBase64Url(crypto.getRandomValues(new Uint8Array(32)))
+  const current = getCsrfCookieValues(event).find(value => value.length >= 32)
+  const token = current ?? toBase64Url(crypto.getRandomValues(new Uint8Array(32)))
+  // Flask keeps the CSRF token in its signed session cookie, which has no
+  // Max-Age/Expires and therefore lives for the browser session
+  // (app.py:219-226 with Flask's default session cookie). A short fixed
+  // lifetime here made the token expire while an open page still held it,
+  // which produced a 403 that Flask never shows.
   setCookie(event, CSRF_COOKIE, token, {
     httpOnly: false,
     secure: secureCookie(event),
     sameSite: 'lax',
     path: '/',
-    maxAge: CSRF_SECONDS,
   })
   return token
 }
@@ -88,9 +117,12 @@ export function assertSameOriginAndCsrf(event: any, suppliedToken: unknown): voi
   if (originValue !== getRequestURL(event).origin) {
     throw createError({ statusCode: 403, statusMessage: 'Cross-origin request rejected.' })
   }
-  const cookieToken = getCookie(event, CSRF_COOKIE) ?? ''
   const bodyToken = typeof suppliedToken === 'string' ? suppliedToken : ''
-  if (!cookieToken || !bodyToken || !safeTextEqual(cookieToken, bodyToken)) {
+  // The submitted token must equal one of the cookie values the browser sent.
+  // Accepting any occurrence keeps the double-submit guarantee while ignoring
+  // the order in which a browser lists duplicate cookies.
+  const matchesCookie = !!bodyToken && getCsrfCookieValues(event).some(cookieToken => safeTextEqual(cookieToken, bodyToken))
+  if (!matchesCookie) {
     throw createError({ statusCode: 403, statusMessage: 'CSRF token missing or invalid.' })
   }
 }
