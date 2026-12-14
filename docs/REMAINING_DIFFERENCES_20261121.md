@@ -541,3 +541,40 @@ redeploy, no commits. Full evidence:
   manifest, all verification reports. A sequential re-verification script
   (`scripts/final-public-delivery-verification.mjs`) is ready for after the
   quota resets.
+
+---
+
+## 2026-12-07 — Completion sprint re-verification
+
+Verification and documentation pass only; no application behavior changed, no
+production access, no deploy, no commit.
+
+- **Counts corrected:** this document's earlier "46 test files / 510 tests"
+  entry and `docs/PARITY_HARNESS.md`'s "121 tests / 15 files" were dated
+  snapshots. The current worktree run is **52 test files / 579 tests** plus a
+  green build at commit `6c63746` (2026-12-07, `npm run verify`). Historical
+  entries above keep their original dates and numbers.
+- **New coverage, no duplicates:** `tests/auth-login-environment.test.ts` gained
+  session-lifecycle cases (cookie flags, persistence across two `/api/auth/me`
+  calls and `/api/studio/profile`, logout invalidation, forged-payload
+  rejection). The file now holds 16 tests, including the existing environment
+  selection and Production fail-closed cases.
+- **Test-gate stabilization:** `tests/index-application-script.test.ts` runs the
+  real shell script with stub binaries; one case timed out only under parallel
+  full-suite load. The file now has a 20 s budget. Assertions are unchanged.
+- **Browser automation status changed since the 2026-11-22 row:** Safari 26.5
+  remote automation is enabled on this machine and the dependency-free
+  `scripts/browser-csrf-check.mjs` check passed 7/7 against the local dev server
+  in the prior verification session. This covers the real-browser CSRF/session
+  flow only; a full human visual review is still not performed and is not
+  claimed.
+- **Preserved behavioral difference newly recorded:** `server/api/auth/me.get.ts`
+  and `app/middleware/auth.ts` require `email_verified === 1` for a session;
+  Flask's `login_required` (`src/app.py:186-203`) only checks `user_id`. The
+  difference is unreachable through the normal login flow (unverified accounts
+  cannot sign in) and is stricter than Flask. It is preserved pending an owner
+  decision; see `docs/COMPLETION_SPRINT_20261207.md` §6.
+- **No new functional defect** was confirmed in registration/verification,
+  password reset/resend, studio editing, episode publishing, uploads, D1/R2
+  persistence, route/response parity, or error handling. Full evidence mapping:
+  `docs/COMPLETION_SPRINT_20261207.md` §4.
