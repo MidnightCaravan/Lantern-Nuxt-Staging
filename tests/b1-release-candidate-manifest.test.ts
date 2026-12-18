@@ -43,11 +43,12 @@ const baseAssessmentInput = {
   head: '1111111111111111111111111111111111111111',
   worktreeFiles: [],
   releaseState: {
+    approvalModel: 'single-owner',
     sourceCommit: '1111111111111111111111111111111111111111',
-    gates: { G0: { pass: true }, G1: { pass: true }, G2: { pass: true }, G3: { pass: true } },
-    blockers: { B1: { closed: true } },
+    gates: Object.fromEntries(['G0', 'G1', 'G2', 'G3'].map((id) => [id, { title: id, pass: true, evidence: 'fixture release evidence' }])),
+    blockers: Object.fromEntries(['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'].map((id) => [id, { title: id, closed: true, evidence: 'fixture release evidence' }])),
   },
-  signoff: { commit: '1111111111111111111111111111111111111111', roles: { applicationOwner: { date: '2026-12-14' } } },
+  signoff: createSingleOwnerSignoff('1111111111111111111111111111111111111111'),
   artifact: { path: '.output/release-manifest.json', present: true, sourceCommit: '1111111111111111111111111111111111111111' },
   committedChanges: [],
 }
@@ -103,7 +104,7 @@ describe('B1 release candidate manifest assessment', () => {
 
     expect(assessment.conditions.worktreeClean).toBe(false)
     expect(reasons).toMatch(/worktree is not clean: 0 modified tracked file\(s\) and 1 untracked file\(s\)/)
-    expect(reasons).toMatch(/G1: G1 is not passing/)
+    expect(reasons).toMatch(/G1: G1 — fixture gate blocked/)
     expect(assessment.newCandidateApprovalRequired).toBe(true)
   })
 
@@ -121,6 +122,73 @@ describe('B1 release candidate manifest assessment', () => {
     })
     expect(staleArtifact.status).toBe('blocked')
     expect(staleArtifact.reasons.join('\n')).toMatch(/candidate release artifact was built from/)
+  })
+
+  it('blocks on every invalid or incomplete sign-off and includes every validation failure in reasons', () => {
+    const source = baseAssessmentInput.signoff
+    const cases: Array<[string, Record<string, any>, RegExp]> = [
+      ['missing signoff', null as any, /no release sign-off file was provided/],
+      ['wrong approval model', { ...source, approvalModel: 'four-role' }, /sign-off approvalModel must be single-owner/],
+      ['wrong commit', { ...source, commit: '2222222222222222222222222222222222222222' }, /does not match pinned release commit/],
+      ['no independent review acknowledgement', { ...source, noIndependentHumanReview: false }, /noIndependentHumanReview must be true/],
+      ['no risk acknowledgement', { ...source, acceptsInfrastructureAndSecurityRisk: false }, /acceptsInfrastructureAndSecurityRisk must be true/],
+      ['missing roles', { ...source, roles: null }, /sign-off roles must contain only applicationOwner/],
+      ['missing applicationOwner', { ...source, roles: {} }, /applicationOwner has not approved/],
+      ['unsupported legacy role', { ...source, roles: { ...source.roles, infraCloudflare: { approved: true, name: 'Role', date: '2026-12-14' } } }, /unsupported legacy role infraCloudflare/],
+      ['owner not approved', { ...source, roles: { applicationOwner: { ...source.roles.applicationOwner, approved: false } } }, /applicationOwner has not approved/],
+      ['missing owner name', { ...source, roles: { applicationOwner: { ...source.roles.applicationOwner, name: '  ' } } }, /applicationOwner name is required/],
+      ['invalid owner date', { ...source, roles: { applicationOwner: { ...source.roles.applicationOwner, date: '2026-02-30' } } }, /valid ISO date/],
+    ]
+
+    for (const [label, signoff, expected] of cases) {
+      const assessment = assessReleaseReadiness({ ...baseAssessmentInput, signoff })
+      const reasons = assessment.reasons.join('\n')
+      expect(assessment.status, label).toBe('blocked')
+      expect(assessment.exactDeployableIdentity, label).toBeNull()
+      expect(assessment.newCandidateApprovalRequired, label).toBe(true)
+      expect(reasons, label).toMatch(expected)
+    }
+  })
+
+  it('includes every gate validation failure in reasons for incomplete sign-off and malformed gate state', () => {
+    const state = {
+      approvalModel: 'legacy',
+      sourceCommit: 'abc123',
+      gates: {
+        G0: { title: 'G0', pass: true, evidence: 'ok' },
+        G1: { title: 'G1', pass: false, evidence: 'blocked' },
+        G2: { title: 'G2', pass: true },
+        G3: 'malformed',
+      },
+      blockers: {
+        B1: { title: 'B1', closed: false, evidence: 'open' },
+        B2: { title: '', closed: true, evidence: 'ok' },
+      },
+    }
+    const signoff = { ...baseAssessmentInput.signoff, noIndependentHumanReview: false }
+    const assessment = assessReleaseReadiness({ ...baseAssessmentInput, releaseState: state, signoff })
+    const reasons = assessment.reasons.join('\n')
+
+    const expectedFailureFragments = [
+      'B3: required blocker record is missing',
+      'B4: required blocker record is missing',
+      'B5: required blocker record is missing',
+      'B6: required blocker record is missing',
+      'B7: required blocker record is missing',
+      'G1: G1 — blocked',
+      'G2: gate evidence is required',
+      'G3: gate record must be an object',
+      'B1: B1 is not closed',
+      'B2: blocker title is required',
+      'approvalModel must be single-owner in release state',
+      'sourceCommit must be a full 40-character lowercase hexadecimal SHA',
+      'noIndependentHumanReview must be true',
+    ]
+    expect(assessment.status).toBe('blocked')
+    expect(assessment.exactDeployableIdentity).toBeNull()
+    for (const fragment of expectedFailureFragments) {
+      expect(reasons, fragment).toContain(fragment)
+    }
   })
 
   it('keeps a Phase A sign-off distinct from approval of a newer candidate', () => {

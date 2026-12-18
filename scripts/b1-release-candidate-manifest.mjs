@@ -4,6 +4,11 @@ import { readFile, mkdir, writeFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import {
+  REQUIRED_BLOCKERS,
+  REQUIRED_GATES,
+  evaluateReleaseGates,
+} from './release-gate-core.mjs'
 
 export const PHASE_A_SIGNOFF_COMMIT = 'f62b0abada1ee5b3ba1b0397ae9bfead1245e9de'
 
@@ -104,12 +109,7 @@ export function assessReleaseReadiness({
   const gates = releaseState?.gates && typeof releaseState.gates === 'object' ? releaseState.gates : {}
   const blockers = releaseState?.blockers && typeof releaseState.blockers === 'object' ? releaseState.blockers : {}
   const configuredSourceCommit = typeof releaseState?.sourceCommit === 'string' ? releaseState.sourceCommit : null
-  const failingGates = Object.entries(gates)
-    .filter(([, gate]) => !gate?.pass)
-    .map(([id, gate]) => ({ id, title: gate?.title ?? id }))
-  const openBlockers = Object.entries(blockers)
-    .filter(([, blocker]) => !blocker?.closed)
-    .map(([id, blocker]) => ({ id, title: blocker?.title ?? id }))
+  const releaseGateProblems = evaluateReleaseGates(releaseState, signoff)
 
   const modifiedTrackedCount = worktreeFiles.filter((file) => file.status !== '??').length
   const untrackedCount = worktreeFiles.filter((file) => file.status === '??').length
@@ -125,12 +125,7 @@ export function assessReleaseReadiness({
   if (worktreeFiles.length) {
     addReason(`worktree is not clean: ${modifiedTrackedCount} modified tracked file(s) and ${untrackedCount} untracked file(s)`)
   }
-  for (const gate of failingGates) {
-    addReason(`${gate.id}: ${gate.title} is not passing`)
-  }
-  for (const blocker of openBlockers) {
-    addReason(`${blocker.id}: ${blocker.title} is not closed`)
-  }
+  for (const problem of releaseGateProblems) addReason(problem)
 
   const signoffCommit = typeof signoff?.commit === 'string' ? signoff.commit : null
   const signoffPresent = signoff !== null && signoff !== undefined
@@ -166,8 +161,9 @@ export function assessReleaseReadiness({
 
   const conditions = {
     worktreeClean: worktreeFiles.length === 0,
-    allGatesPassing: failingGates.length === 0,
-    allBlockersClosed: openBlockers.length === 0,
+    releaseGateValidationPassing: releaseGateProblems.length === 0,
+    allGatesPassing: REQUIRED_GATES.every((id) => gates?.[id]?.pass === true),
+    allBlockersClosed: REQUIRED_BLOCKERS.every((id) => blockers?.[id]?.closed === true),
     b1Closed: blockers?.B1?.closed === true,
     g1Passing: gates?.G1?.pass === true,
     configuredSourceCommitMatchesHead,
@@ -178,19 +174,21 @@ export function assessReleaseReadiness({
     candidateArtifactMatchesHead: artifactMatchesHead,
   }
   const ready = Object.values(conditions).every(Boolean)
-  const newCandidateApprovalRequired = !(configuredSourceCommitMatchesHead && signoffMatchesHead)
+  const signoffApprovesHead = releaseGateProblems.length === 0 && signoffMatchesHead
+  const newCandidateApprovalRequired = !(signoffApprovesHead && configuredSourceCommitMatchesHead)
 
   return {
     status: ready ? 'ready' : 'blocked',
     exactDeployableIdentity: ready ? head : null,
     conditions,
+    releaseGateProblems,
     phaseASignoff: {
       historicalCommit: PHASE_A_SIGNOFF_COMMIT,
       recordedCommit: signoffCommit,
       recordedDate: signoff?.roles?.applicationOwner?.date ?? null,
       approvedForPhaseACandidate: signoffCommit === PHASE_A_SIGNOFF_COMMIT,
-      approvedForCurrentHead: signoffMatchesHead,
-      note: signoffMatchesHead
+      approvedForCurrentHead: signoffApprovesHead,
+      note: signoffApprovesHead
         ? 'The recorded sign-off commit matches the current worktree HEAD.'
         : 'A Phase A sign-off, or any sign-off bound to a different commit, does not approve the current candidate.',
     },
