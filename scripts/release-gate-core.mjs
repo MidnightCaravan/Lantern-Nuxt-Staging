@@ -1,11 +1,39 @@
 export const APPROVAL_MODEL = 'single-owner'
 export const REQUIRED_SIGNOFF_ROLES = ['applicationOwner']
+export const REQUIRED_GATES = ['G0', 'G1', 'G2', 'G3']
+export const REQUIRED_BLOCKERS = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7']
 
 const FULL_SOURCE_COMMIT = /^[0-9a-f]{40}$/
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function requireRecords(state, key, requiredIds, kind, problems) {
+  const records = state?.[key]
+  if (!isPlainObject(records)) {
+    problems.push(`${requiredIds[0]}: release state ${key} must be an object containing ${requiredIds.join(', ')}`)
+    for (const id of requiredIds) problems.push(`${id}: required ${kind} record is missing`)
+    return
+  }
+  for (const id of requiredIds) {
+    if (!Object.hasOwn(records, id)) {
+      problems.push(`${id}: required ${kind} record is missing`)
+      continue
+    }
+    const record = records[id]
+    if (!isPlainObject(record)) {
+      problems.push(`${id}: ${kind} record must be an object`)
+      continue
+    }
+    if (!isNonEmptyString(record.title)) problems.push(`${id}: ${kind} title is required`)
+    if (!isNonEmptyString(record.evidence)) problems.push(`${id}: ${kind} evidence is required`)
+  }
 }
 
 function isIsoDate(value) {
@@ -23,15 +51,20 @@ function isIsoDate(value) {
 export function evaluateReleaseGates(state, signoff) {
   const problems = []
 
-  for (const [id, gate] of Object.entries(state?.gates ?? {})) {
-    if (!gate?.pass) {
-      problems.push(`${id}: ${gate?.title ?? id} — ${gate?.evidence ?? 'no evidence recorded'}`)
+  requireRecords(state, 'gates', REQUIRED_GATES, 'gate', problems)
+  requireRecords(state, 'blockers', REQUIRED_BLOCKERS, 'blocker', problems)
+
+  for (const id of REQUIRED_GATES) {
+    const gate = state?.gates?.[id]
+    if (isPlainObject(gate) && gate.pass !== true) {
+      problems.push(`${id}: ${gate.title ?? id} — ${gate.evidence ?? 'no evidence recorded'}`)
     }
   }
 
-  for (const [id, blocker] of Object.entries(state?.blockers ?? {})) {
-    if (!blocker?.closed) {
-      problems.push(`${id}: ${blocker?.title ?? id} is not closed`)
+  for (const id of REQUIRED_BLOCKERS) {
+    const blocker = state?.blockers?.[id]
+    if (isPlainObject(blocker) && blocker.closed !== true) {
+      problems.push(`${id}: ${blocker.title ?? id} is not closed`)
     }
   }
 
