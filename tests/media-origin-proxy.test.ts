@@ -30,6 +30,32 @@ function call(key: string, env: Record<string, any>, headers: Record<string, str
   return callHandler(mediaHandler, { env, params: { key }, headers, method })
 }
 
+// Exercises the canonical production shape: the incoming Request already has
+// the /media/<key> URL, so the proxy must clone it with sanitized headers rather
+// than forwarding it unchanged.
+async function callCanonical(
+  key: string,
+  env: Record<string, any>,
+  headers: Record<string, string> = {},
+  method = 'GET',
+) {
+  const app = createApp()
+  app.use('/media', defineEventHandler(async (event) => {
+    (event as any).context.cloudflare = { env }
+    ;(event as any).context.params = { key }
+    return mediaHandler(event)
+  }))
+  const response = await toWebHandler(app)(new Request(`http://localhost/media/${key}`, { method, headers }))
+  const text = await response.text()
+  return { response, status: response.status, json: text, headers: response.headers }
+}
+
+function expectNoForwardedCredentials(headers: Headers) {
+  expect(headers.get('cookie')).toBeNull()
+  expect(headers.get('authorization')).toBeNull()
+  expect(headers.get('proxy-authorization')).toBeNull()
+}
+
 // Like callHandler, but leaves the response body unconsumed so a test can
 // read the stream directly and verify cancellation propagation.
 async function callRaw(key: string, env: Record<string, any>, headers: Record<string, string> = {}) {
@@ -58,6 +84,92 @@ describe('A1 media-origin proxy', () => {
     expect(origin.calls).toHaveLength(1)
     expect(new URL(origin.calls[0]!.url).pathname).toBe(`/media/${IMAGE_KEY}`)
     expect(origin.calls[0]!.method).toBe('GET')
+  })
+
+  it('strips anonymous browser credentials from canonical /media requests while preserving negotiation headers', async () => {
+    const { bucket, origin, env } = setup()
+    await bucket.put(IMAGE_KEY, IMAGE_BYTES)
+
+    const result = await callCanonical(IMAGE_KEY, env, {
+      cookie: 'lantern_nuxt_session=anonymous-browser-cookie; theme=dark',
+      authorization: 'Bearer anonymous-browser-token',
+      'proxy-authorization': 'Basic anonymous-proxy-credential',
+      accept: 'image/png',
+      'accept-language': 'en',
+    })
+
+    expect(result.status).toBe(200)
+    expect(result.json).toBe(IMAGE_BYTES)
+    expect(origin.calls).toHaveLength(1)
+    expectNoForwardedCredentials(origin.calls[0]!.headers)
+    expect(origin.calls[0]!.headers.get('accept')).toBe('image/png')
+    expect(origin.calls[0]!.headers.get('accept-language')).toBe('en')
+  })
+
+  it('strips authenticated session credentials from fallback requests while preserving Range', async () => {
+    const { bucket, origin, env } = setup()
+    await bucket.put(VIDEO_KEY, VIDEO_BYTES)
+
+    const result = await call(VIDEO_KEY, env, {
+      cookie: 'lantern_nuxt_session=authenticated-browser-cookie',
+      authorization: 'Bearer authenticated-browser-token',
+      'proxy-authorization': 'Basic authenticated-proxy-credential',
+      range: 'bytes=2-5',
+      accept: 'video/mp4',
+    })
+
+    expect(result.status).toBe(206)
+    expect(result.json).toBe('cdef')
+    expect(result.headers.get('content-range')).toBe(`bytes 2-5/${VIDEO_BYTES.length}`)
+    expect(origin.calls).toHaveLength(1)
+    expectNoForwardedCredentials(origin.calls[0]!.headers)
+    expect(origin.calls[0]!.headers.get('range')).toBe('bytes=2-5')
+    expect(origin.calls[0]!.headers.get('accept')).toBe('video/mp4')
+  })
+
+  it('strips credentials from HEAD requests and preserves HEAD semantics', async () => {
+    const { bucket, origin, env } = setup()
+    await bucket.put(VIDEO_KEY, VIDEO_BYTES)
+
+    const result = await call(VIDEO_KEY, env, {
+      cookie: 'lantern_nuxt_session=head-cookie',
+      authorization: 'Bearer head-token',
+      'proxy-authorization': 'Basic head-proxy-credential',
+    }, 'HEAD')
+
+    expect(result.status).toBe(200)
+    expect(result.headers.get('content-length')).toBe(String(VIDEO_BYTES.length))
+    expect(origin.calls).toHaveLength(1)
+    expect(origin.calls[0]!.method).toBe('HEAD')
+    expectNoForwardedCredentials(origin.calls[0]!.headers)
+  })
+
+  it('authorizes a draft owner but still does not forward the session cookie or credentials', async () => {
+    const bucket = createFakeR2()
+    await bucket.put(VIDEO_KEY, VIDEO_BYTES)
+    const origin = createFlaskMediaOrigin(bucket)
+    const db = createFakeD1({ works: [
+      { id: 12, creator_id: 7, title: 'Draft video', description: '', type: 'Video', status: 'draft', cover: null, video_path: `/media/${VIDEO_KEY}` },
+    ] })
+    const env = {
+      ...testEnv(db, createFakeD1(), createFakeR2(), bucket),
+      LANTERN_MEDIA_ORIGIN: origin,
+    }
+    const session = await makeSession(7, 'production', env)
+
+    const result = await callCanonical(VIDEO_KEY, env, {
+      cookie: `lantern_nuxt_session=${session}; lantern_nuxt_csrf=csrf-cookie`,
+      authorization: 'Bearer owner-browser-token',
+      'proxy-authorization': 'Basic owner-proxy-credential',
+      range: 'bytes=0-3',
+    })
+
+    expect(result.status).toBe(206)
+    expect(result.json).toBe('abcd')
+    expect(result.headers.get('cache-control')).toBe('private, no-store')
+    expect(origin.calls).toHaveLength(1)
+    expectNoForwardedCredentials(origin.calls[0]!.headers)
+    expect(origin.calls[0]!.headers.get('range')).toBe('bytes=0-3')
   })
 
   it('forwards HEAD and preserves Flask status and headers', async () => {

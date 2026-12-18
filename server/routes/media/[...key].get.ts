@@ -30,21 +30,36 @@ function parseRange(header: string, size: number): { start:number; end:number } 
   return { start, end }
 }
 
+// Browser credentials are for the Nuxt authorization gate only. They must
+// never reach the independent Flask media origin, including for public media.
+const MEDIA_ORIGIN_CREDENTIAL_HEADERS = ['cookie', 'authorization', 'proxy-authorization']
+
+function sanitizedMediaOriginHeaders(headers: HeadersInit): Headers {
+  const sanitized = new Headers(headers)
+  for (const name of MEDIA_ORIGIN_CREDENTIAL_HEADERS) sanitized.delete(name)
+  return sanitized
+}
+
 // Build the request forwarded to the independent Flask media origin.
-// In production the incoming Request already has the canonical /media/<key>
-// URL and is forwarded unchanged. The constructed form covers embedded/Nitro
-// test contexts where the route is mounted under a different path.
+// The incoming Request is never forwarded unchanged: its headers are cloned and
+// credential headers are removed. The constructed form covers embedded/Nitro
+// test contexts where the route is mounted under a different path and applies
+// the same sanitization to the event headers.
 function buildMediaOriginRequest(event: any, rawKey: string): Request {
   const incoming = event?.request
   if (incoming instanceof Request) {
-    try { if (new URL(incoming.url).pathname.startsWith('/media/')) return incoming } catch {}
+    try {
+      if (new URL(incoming.url).pathname.startsWith('/media/')) {
+        return new Request(incoming, { headers: sanitizedMediaOriginHeaders(incoming.headers) })
+      }
+    } catch {}
   }
   const requestUrl = getRequestURL(event)
   const url = new URL(`/media/${rawKey}`, requestUrl.origin)
   requestUrl.searchParams.forEach((value, name) => url.searchParams.append(name, value))
   return new Request(url.toString(), {
     method: getMethod(event) || 'GET',
-    headers: getRequestHeaders(event) as HeadersInit,
+    headers: sanitizedMediaOriginHeaders(getRequestHeaders(event) as HeadersInit),
   })
 }
 
