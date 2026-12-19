@@ -13,6 +13,38 @@ was the approved `SELECT`-only D1 inventory (invocations are itemized in
 This is the next concrete step for releasing the media privacy gate that
 already exists in the worktree but is not deployed.
 
+## Amendment — 2026-12-19: response cache policy
+
+This amendment records a later worktree change. It does **not** revise the
+historical evidence above or in §5, which describes the deployed `f62b0ab`
+build and the `public, max-age=31536000` header emitted by that build and by
+the Flask media origin.
+
+- The Nuxt media gate now returns `Cache-Control: no-store` for published
+  media. Published media remains publicly accessible; it is simply no longer
+  cached by clients.
+- Owner-only (draft/unpublished) media returns `Cache-Control: private, no-store`.
+- Anonymous and non-owner requests for private media return `404`.
+- The policy applies to both direct R2 responses and Service Binding responses.
+  For Service Binding responses, the gate clones the origin headers and removes
+  upstream `CDN-Cache-Control`, `Cloudflare-CDN-Cache-Control`,
+  `Surrogate-Control`, and `Expires` before returning the response, preserving
+  status, content headers, range headers, and streaming.
+- Error responses, including `404`, `416`, and `503`, also return
+  `Cache-Control: no-store`.
+- The Flask media origin's historical `public, max-age=31536000` header is not
+  the response policy enforced through the Nuxt gate.
+- `no-store` cannot recall previously downloaded browser copies or purge
+  existing Workers Cache entries. The Workers Cache and zone-cache purge
+  requirements in §5 remain unchanged and still require separate review and
+  approval. This amendment adds no public purge endpoint and performs no
+  Cloudflare operation.
+- Future read-only verification criteria are updated in §5.4 step 6:
+  published media returns `200` with `Cache-Control: no-store`; owner-only media
+  returns `200` with `Cache-Control: private, no-store`; anonymous and non-owner
+  private requests return `404`.
+- This change is local to the worktree and not deployed.
+
 ## Production inventory execution results — 2026-12-13
 
 The inventory approval in §6 was granted and used for the 2026-12-13
@@ -353,9 +385,10 @@ Prioritize the subset that needs revocation:
 5. **Purge per layer, in dependency order:** Workers Cache entrypoint(s) →
    zone CDN (only if a zone-proxied hostname exists) → any separate R2 public
    domain. A zone purge must never be recorded as covering Workers Cache.
-6. **Verify** (read-only, approved): anonymous `GET`/`HEAD` of a private key
-   returns `404`; the owner session returns `200` with `private, no-store`; a
-   published key still returns `200` with `public, max-age=31536000`. A stale
+6. **Verify** (read-only, approved; criteria updated by the 2026-12-19
+   amendment): anonymous and non-owner `GET`/`HEAD`/range requests for a
+   private key return `404`; the owner session returns `200` with
+   `private, no-store`; a published key returns `200` with `no-store`. A stale
    `200` for a private key after purge points to an untouched layer or a
    client copy, not to success.
 7. **Record residual risk:** browser copies already downloaded under the

@@ -78,7 +78,7 @@ describe('A1 media-origin proxy', () => {
     expect(result.status).toBe(200)
     expect(result.json).toBe(IMAGE_BYTES)
     expect(result.headers.get('content-type')).toBe('image/png')
-    expect(result.headers.get('cache-control')).toBe('public, max-age=31536000')
+    expect(result.headers.get('cache-control')).toBe('no-store')
     expect(result.headers.get('accept-ranges')).toBeNull()
     expect(result.headers.get('content-range')).toBeNull()
     expect(origin.calls).toHaveLength(1)
@@ -172,6 +172,81 @@ describe('A1 media-origin proxy', () => {
     expect(origin.calls[0]!.headers.get('range')).toBe('bytes=0-3')
   })
 
+  it('overrides upstream cache directives on published Service Binding responses', async () => {
+    const { env } = setup()
+    let receivedInit: RequestInit | undefined
+    env.LANTERN_MEDIA_ORIGIN = {
+      fetch: async (_request: Request, init?: RequestInit) => {
+        receivedInit = init
+        return new Response(IMAGE_BYTES, {
+          status: 200,
+          headers: {
+            'Content-Type': 'image/png',
+            'Content-Length': String(IMAGE_BYTES.length),
+            'Cache-Control': 'public, max-age=31536000',
+            'CDN-Cache-Control': 'public, max-age=31536000',
+            'Cloudflare-CDN-Cache-Control': 'public, max-age=31536000',
+            'Surrogate-Control': 'max-age=31536000',
+            'Expires': 'Wed, 21 Oct 2026 07:28:00 GMT',
+          },
+        })
+      },
+    }
+    const result = await call(IMAGE_KEY, env)
+    expect(result.status).toBe(200)
+    expect(result.json).toBe(IMAGE_BYTES)
+    expect(result.headers.get('content-type')).toBe('image/png')
+    expect(result.headers.get('content-length')).toBe(String(IMAGE_BYTES.length))
+    expect(result.headers.get('cache-control')).toBe('no-store')
+    expect(result.headers.get('cdn-cache-control')).toBeNull()
+    expect(result.headers.get('cloudflare-cdn-cache-control')).toBeNull()
+    expect(result.headers.get('surrogate-control')).toBeNull()
+    expect(result.headers.get('expires')).toBeNull()
+    expect(receivedInit).toEqual({ cache: 'no-store' })
+  })
+
+  it('overrides upstream cache directives on authorized private Service Binding responses', async () => {
+    const bucket = createFakeR2()
+    await bucket.put(VIDEO_KEY, VIDEO_BYTES)
+    const db = createFakeD1({ works: [
+      { id: 12, creator_id: 7, title: 'Draft video', description: '', type: 'Video', status: 'draft', cover: null, video_path: `/media/${VIDEO_KEY}` },
+    ] })
+    const env = {
+      ...testEnv(db, createFakeD1(), createFakeR2(), bucket),
+      LANTERN_MEDIA_ORIGIN: {
+        fetch: async () => new Response(VIDEO_BYTES.slice(2, 6), {
+          status: 206,
+          headers: {
+            'Content-Type': 'video/mp4',
+            'Content-Length': '4',
+            'Content-Range': `bytes 2-5/${VIDEO_BYTES.length}`,
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'public, max-age=31536000',
+            'CDN-Cache-Control': 'public, max-age=31536000',
+            'Cloudflare-CDN-Cache-Control': 'public, max-age=31536000',
+            'Surrogate-Control': 'max-age=31536000',
+            'Expires': 'Wed, 21 Oct 2026 07:28:00 GMT',
+          },
+        }),
+      },
+    }
+    const session = await makeSession(7, 'production', env)
+    const result = await call(VIDEO_KEY, env, {
+      cookie: `lantern_nuxt_session=${session}`,
+      range: 'bytes=2-5',
+    })
+    expect(result.status).toBe(206)
+    expect(result.json).toBe('cdef')
+    expect(result.headers.get('content-type')).toBe('video/mp4')
+    expect(result.headers.get('content-length')).toBe('4')
+    expect(result.headers.get('content-range')).toBe(`bytes 2-5/${VIDEO_BYTES.length}`)
+    expect(result.headers.get('cache-control')).toBe('private, no-store')
+    expect(result.headers.get('cdn-cache-control')).toBeNull()
+    expect(result.headers.get('cloudflare-cdn-cache-control')).toBeNull()
+    expect(result.headers.get('surrogate-control')).toBeNull()
+    expect(result.headers.get('expires')).toBeNull()
+  })
+
   it('forwards HEAD and preserves Flask status and headers', async () => {
     const { bucket, origin, env } = setup()
     await bucket.put(VIDEO_KEY, VIDEO_BYTES)
@@ -179,7 +254,7 @@ describe('A1 media-origin proxy', () => {
     const result = await call(VIDEO_KEY, env, {}, 'HEAD')
     expect(result.status).toBe(200)
     expect(result.headers.get('content-type')).toBe('video/mp4')
-    expect(result.headers.get('cache-control')).toBe('public, max-age=31536000')
+    expect(result.headers.get('cache-control')).toBe('no-store')
     expect(result.headers.get('accept-ranges')).toBe('bytes')
     expect(result.headers.get('content-length')).toBe(String(VIDEO_BYTES.length))
     expect(origin.calls[0]!.method).toBe('HEAD')
@@ -195,7 +270,7 @@ describe('A1 media-origin proxy', () => {
     expect(result.headers.get('content-range')).toBe(`bytes 2-5/${VIDEO_BYTES.length}`)
     expect(result.headers.get('content-length')).toBe('4')
     expect(result.headers.get('accept-ranges')).toBe('bytes')
-    expect(result.headers.get('cache-control')).toBe('public, max-age=31536000')
+    expect(result.headers.get('cache-control')).toBe('no-store')
   })
 
   it('preserves a suffix Range response', async () => {

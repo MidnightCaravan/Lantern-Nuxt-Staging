@@ -40,6 +40,27 @@ function sanitizedMediaOriginHeaders(headers: HeadersInit): Headers {
   return sanitized
 }
 
+// The Nuxt gate owns the response cache policy. Published media stays publicly
+// accessible, but clients must not cache it; private media remains private.
+// Upstream cache directives are stripped so the Flask origin's historical
+// one-year policy cannot survive the gate.
+const UPSTREAM_CACHE_HEADERS = [
+  'cdn-cache-control',
+  'cloudflare-cdn-cache-control',
+  'surrogate-control',
+  'expires',
+]
+
+function mediaCacheControl(isPrivate: boolean): string {
+  return isPrivate ? 'private, no-store' : 'no-store'
+}
+
+function applyMediaCachePolicy(headers: Headers, isPrivate: boolean): Headers {
+  for (const name of UPSTREAM_CACHE_HEADERS) headers.delete(name)
+  headers.set('Cache-Control', mediaCacheControl(isPrivate))
+  return headers
+}
+
 // Build the request forwarded to the independent Flask media origin.
 // The incoming Request is never forwarded unchanged: its headers are cloned and
 // credential headers are removed. The constructed form covers embedded/Nitro
@@ -64,6 +85,17 @@ function buildMediaOriginRequest(event: any, rawKey: string): Request {
 }
 
 export default defineEventHandler(async (event) => {
+  try {
+    return await serveMedia(event)
+  } catch (error) {
+    // Authorization failures, missing objects, and other error responses must
+    // never be cached by a client or an intermediary.
+    setResponseHeader(event, 'Cache-Control', 'no-store')
+    throw error
+  }
+})
+
+async function serveMedia(event: any) {
   const rawKey = String(getRouterParam(event, 'key') ?? '')
   const key = rawKey
   // Upload producers use URL-safe key characters. Reject encoded or normalized
@@ -116,17 +148,17 @@ export default defineEventHandler(async (event) => {
   let bucket: any = stagingObject ? env.lantern_staging_media : env.lantern_media
 
   // A1 production-style media path. When the Service Binding is present,
-  // production media is answered verbatim by the Flask media origin: status,
-  // body, headers and streaming are the Worker's, not re-created here.
-  // Staging-preview objects keep their existing local R2 behavior above/below.
-  // If no binding is configured, the previous direct-R2 behavior is preserved.
+  // production media is answered by the Flask media origin; the Nuxt gate
+  // preserves its status, body, content headers, range headers, and streaming
+  // while enforcing its own cache policy. Staging-preview objects keep their
+  // existing local R2 behavior above/below. If no binding is configured, the
+  // previous direct-R2 behavior is preserved.
   if (!stagingObject && env.LANTERN_MEDIA_ORIGIN && typeof env.LANTERN_MEDIA_ORIGIN.fetch === 'function') {
     const response = await env.LANTERN_MEDIA_ORIGIN.fetch(buildMediaOriginRequest(event, rawKey), { cache: 'no-store' })
-    if (!isPrivateResponse) return response
-    // The Flask media Worker always emits public caching. An authorized draft
-    // response must override that policy before it leaves the Nuxt gate.
-    const headers = new Headers(response.headers)
-    headers.set('Cache-Control', 'private, no-store')
+    // The Flask media Worker always emits public caching. Clone its headers so
+    // status, content headers, range headers, and streaming are preserved while
+    // the Nuxt gate enforces its own cache policy for public and private media.
+    const headers = applyMediaCachePolicy(new Headers(response.headers), isPrivateResponse)
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
   }
 
@@ -174,7 +206,7 @@ export default defineEventHandler(async (event) => {
   // The Flask Worker always derives the response type from the object key
   // (worker.py:1058-1071), not from R2 metadata.
   setResponseHeader(event, 'Content-Type', contentType)
-  setResponseHeader(event, 'Cache-Control', isPrivateResponse ? 'private, no-store' : 'public, max-age=31536000')
+  setResponseHeader(event, 'Cache-Control', mediaCacheControl(isPrivateResponse))
   if (contentType.startsWith('video/')) setResponseHeader(event, 'Accept-Ranges', 'bytes')
   return object.body
-})
+}

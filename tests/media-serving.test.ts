@@ -52,15 +52,46 @@ function options(key: string, headers: Record<string, string> = {}, method = 'GE
 }
 
 describe('media privacy authorization', () => {
-  it('allows anonymous published cover and video access with public caching', async () => {
+  it('allows anonymous published cover, video, and comic-page access with no-store caching', async () => {
     const { env, production } = fixture()
     await production.put(COVER, 'cover')
     await production.put(VIDEO, 'abcdefghij')
-    for (const key of [COVER, VIDEO]) {
+    await production.put(PAGE, 'published page')
+    for (const key of [COVER, VIDEO, PAGE]) {
       const result = await callHandler(mediaHandler, { env, ...options(key) })
       expect(result.status).toBe(200)
-      expect(result.headers.get('cache-control')).toBe('public, max-age=31536000')
+      expect(result.headers.get('cache-control')).toBe('no-store')
     }
+  })
+
+  it('serves published HEAD and ranged requests with no-store caching', async () => {
+    const { env, production } = fixture()
+    await production.put(COVER, 'cover')
+    await production.put(VIDEO, 'abcdefghij')
+    const head = await callHandler(headHandler, { env, ...options(COVER, {}, 'HEAD') })
+    expect(head.status).toBe(200)
+    expect(head.headers.get('cache-control')).toBe('no-store')
+    const imageRange = await callHandler(mediaHandler, { env, ...options(COVER, { range: 'bytes=0-2' }) })
+    expect(imageRange.status).toBe(200)
+    expect(imageRange.headers.get('cache-control')).toBe('no-store')
+    const videoRange = await callHandler(mediaHandler, { env, ...options(VIDEO, { range: 'bytes=0-2' }) })
+    expect(videoRange.status).toBe(206)
+    expect(videoRange.headers.get('content-range')).toBe('bytes 0-2/10')
+    expect(videoRange.headers.get('cache-control')).toBe('no-store')
+  })
+
+  it('marks denied, missing, and invalid-request error responses no-store', async () => {
+    const { env, productionDb } = fixture()
+    productionDb.state.works.find((work: any) => work.id === 10)!.status = 'draft'
+    const denied = await callHandler(mediaHandler, { env, ...options(COVER) })
+    expect(denied.status).toBe(404)
+    expect(denied.headers.get('cache-control')).toBe('no-store')
+    const unknown = await callHandler(mediaHandler, { env, ...options('uploads/covers/999/unknown.png') })
+    expect(unknown.status).toBe(404)
+    expect(unknown.headers.get('cache-control')).toBe('no-store')
+    const invalid = await callHandler(mediaHandler, { env, ...options('uploads/../secret.png') })
+    expect(invalid.status).toBe(404)
+    expect(invalid.headers.get('cache-control')).toBe('no-store')
   })
 
   it('allows anonymous comic-page access only when work and episode are published', async () => {
@@ -202,7 +233,7 @@ describe('media privacy authorization', () => {
     await production.put(COVER, 'was public')
     const firstResponse = await callHandler(mediaHandler, { env, ...options(COVER) })
     expect(firstResponse.status).toBe(200)
-    expect(firstResponse.headers.get('cache-control')).toBe('public, max-age=31536000')
+    expect(firstResponse.headers.get('cache-control')).toBe('no-store')
 
     productionDb.state.works.find((work: any) => work.id === 10)!.status = 'draft'
     production.get.mockClear()
