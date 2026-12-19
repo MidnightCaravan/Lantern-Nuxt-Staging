@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 
 export const FULL_COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/
@@ -78,12 +78,83 @@ export function validateControlCheckout(root, controlSha) {
   return problems
 }
 
+function trustedRelativePath(root, relativePath, label) {
+  if (typeof relativePath !== 'string' || !relativePath.trim()) {
+    throw new Error(`${label}: a repository-relative path is required`)
+  }
+  if (path.isAbsolute(relativePath) || relativePath.includes('\\') || relativePath.includes('\0')) {
+    throw new Error(`${label}: path must be repository-relative`)
+  }
+  const resolvedRoot = path.resolve(root)
+  const resolved = path.resolve(resolvedRoot, relativePath)
+  if (resolved !== resolvedRoot && !resolved.startsWith(`${resolvedRoot}${path.sep}`)) {
+    throw new Error(`${label}: path escapes the repository`)
+  }
+  return { resolvedRoot, resolved }
+}
+
+/**
+ * Validate that a release-control or artifact-manifest path is a regular,
+ * non-symlink file inside the trusted worktree before it is read.
+ */
+export function assertTrustedRegularFile(root, relativePath, label = 'file') {
+  const { resolvedRoot, resolved } = trustedRelativePath(root, relativePath, label)
+  let fileStat
+  try {
+    fileStat = lstatSync(resolved)
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      const missing = new Error(`${label}: file is missing`)
+      missing.code = 'ENOENT'
+      throw missing
+    }
+    throw new Error(`${label}: could not be inspected (${error?.message ?? error})`)
+  }
+  if (fileStat.isSymbolicLink()) {
+    throw new Error(`${label}: must be a regular file, not a symbolic link`)
+  }
+  if (!fileStat.isFile()) {
+    throw new Error(`${label}: must be a regular file`)
+  }
+  try {
+    const real = realpathSync(resolved)
+    const realRoot = realpathSync(resolvedRoot)
+    if (real !== realRoot && !real.startsWith(`${realRoot}${path.sep}`)) {
+      throw new Error(`${label}: resolves outside the repository`)
+    }
+  } catch (error) {
+    if (error?.message?.startsWith(`${label}:`)) throw error
+    throw new Error(`${label}: could not be resolved (${error?.message ?? error})`)
+  }
+  return resolved
+}
+
+export function readTrustedFile(root, relativePath, label = 'file') {
+  return readFileSync(assertTrustedRegularFile(root, relativePath, label), 'utf8')
+}
+
+export function readTrustedJson(root, relativePath, label = 'file') {
+  return JSON.parse(readTrustedFile(root, relativePath, label))
+}
+
+export function trustedRegularFileProblem(root, relativePath, label = 'file') {
+  try {
+    assertTrustedRegularFile(root, relativePath, label)
+    return null
+  } catch (error) {
+    if (error?.code === 'ENOENT') return `${label}: ${relativePath} is missing`
+    const prefix = `${label}:`
+    const message = String(error?.message ?? error)
+    return `${label}: ${relativePath} ${message.startsWith(prefix) ? message.slice(prefix.length).trim() : message}`
+  }
+}
+
 export function validateTrackedCleanFiles(root, relativePaths) {
   const problems = []
   for (const relativePath of relativePaths) {
-    const absolutePath = path.resolve(root, relativePath)
-    if (!existsSync(absolutePath)) {
-      problems.push(`control file: ${relativePath} is missing`)
+    const fileProblem = trustedRegularFileProblem(root, relativePath, 'control file')
+    if (fileProblem) {
+      problems.push(fileProblem)
       continue
     }
     try {
@@ -125,6 +196,13 @@ function assertPathInsideRoot(root, candidate, label) {
 }
 
 export function computeFileHash(filePath) {
+  const fileStat = lstatSync(filePath)
+  if (fileStat.isSymbolicLink()) {
+    throw new Error(`refusing to hash symbolic link: ${filePath}`)
+  }
+  if (!fileStat.isFile()) {
+    throw new Error(`refusing to hash non-regular file: ${filePath}`)
+  }
   const data = readFileSync(filePath)
   return {
     sha256: `sha256:${createHash('sha256').update(data).digest('hex')}`,
@@ -350,6 +428,57 @@ function forbiddenIdentifierProblems(label, source, config) {
 }
 
 /**
+ * Cache options documented by the Wrangler 4.162.0 config schema
+ * (`definitions.CacheOptions`). Anything else in a `cache` block is rejected
+ * rather than silently forwarded to a deployment.
+ */
+const CACHE_OPTION_KEYS = new Set(['enabled', 'cross_version_cache'])
+
+/**
+ * Validates the `cache` block for the two privacy-release configurations.
+ * The block must be present, `enabled` must be a boolean fixed to `false`, and
+ * only documented nested options are accepted.
+ */
+function cacheOptionProblems(label, config) {
+  const cache = config.cache
+  if (cache === undefined) {
+    return [`${label}: cache must remain present with enabled: false for the media privacy release`]
+  }
+  if (cache === null || typeof cache !== 'object' || Array.isArray(cache)) {
+    return [`${label}: cache must be an object`]
+  }
+  const problems = []
+  for (const key of Object.keys(cache)) {
+    if (!CACHE_OPTION_KEYS.has(key)) problems.push(`${label}: unexpected cache option ${key}`)
+  }
+  if (typeof cache.enabled !== 'boolean') {
+    problems.push(`${label}: cache.enabled must be a boolean`)
+  } else if (cache.enabled !== false) {
+    problems.push(`${label}: cache.enabled must be false for the media privacy release`)
+  }
+  if (cache.cross_version_cache !== undefined && typeof cache.cross_version_cache !== 'boolean') {
+    problems.push(`${label}: cache.cross_version_cache must be a boolean when present`)
+  }
+  return problems
+}
+
+function regularConfigFileProblem(configPath, label, displayPath) {
+  try {
+    const fileStat = lstatSync(configPath)
+    if (fileStat.isSymbolicLink()) {
+      return `${label}: ${displayPath} must be a regular file, not a symbolic link`
+    }
+    if (!fileStat.isFile()) {
+      return `${label}: ${displayPath} must be a regular file`
+    }
+    return null
+  } catch (error) {
+    if (error?.code === 'ENOENT') return `${label}: ${displayPath} is missing`
+    return `${label}: could not be inspected (${error?.message ?? error})`
+  }
+}
+
+/**
  * Validates the owner-approved A1 production shape. The Nuxt Worker replaces
  * the existing `lantern` Worker, keeps workers.dev serving the canonical host,
  * and reaches the private Flask media Worker through a Service Binding.
@@ -361,9 +490,8 @@ export function validateProductionConfig(root, options = {}) {
     checkMediaConfig = true,
   } = options
 
-  if (!existsSync(configPath)) {
-    return [`production config: ${RELEASE_CONFIG_PATH} is missing`]
-  }
+  const productionFileProblem = regularConfigFileProblem(configPath, 'production config', RELEASE_CONFIG_PATH)
+  if (productionFileProblem) return [productionFileProblem]
 
   let releaseSource
   let config
@@ -383,6 +511,7 @@ export function validateProductionConfig(root, options = {}) {
     'name',
     'workers_dev',
     'preview_urls',
+    'cache',
     'main',
     'compatibility_date',
     'assets',
@@ -396,6 +525,7 @@ export function validateProductionConfig(root, options = {}) {
   for (const key of Object.keys(config)) {
     if (!productionAllowedKeys.has(key)) problems.push(`production config: unexpected key ${key}`)
   }
+  problems.push(...cacheOptionProblems('production config', config))
   if (config.name !== APPROVED_PRODUCTION_WORKER) {
     problems.push(`production config: Worker name must be the approved A1 name ${APPROVED_PRODUCTION_WORKER}`)
   }
@@ -448,8 +578,9 @@ export function validateProductionConfig(root, options = {}) {
   problems.push(...forbiddenIdentifierProblems('production config', releaseSource, config))
 
   if (!checkMediaConfig) return problems
-  if (!existsSync(mediaConfigPath)) {
-    problems.push(`media config: ${MEDIA_RELEASE_CONFIG_PATH} is missing`)
+  const mediaFileProblem = regularConfigFileProblem(mediaConfigPath, 'media config', MEDIA_RELEASE_CONFIG_PATH)
+  if (mediaFileProblem) {
+    problems.push(mediaFileProblem)
     return problems
   }
 
@@ -500,11 +631,13 @@ export function validateProductionConfig(root, options = {}) {
     'compatibility_flags',
     'workers_dev',
     'preview_urls',
+    'cache',
     'r2_buckets',
   ])
   for (const key of Object.keys(mediaConfig)) {
     if (!allowedKeys.has(key)) problems.push(`media config: unexpected key ${key}`)
   }
+  problems.push(...cacheOptionProblems('media config', mediaConfig))
   problems.push(...forbiddenIdentifierProblems('media config', mediaSource, mediaConfig))
   for (const forbidden of [
     PRODUCTION_D1_DATABASE_ID,

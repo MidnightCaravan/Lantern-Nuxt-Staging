@@ -8,7 +8,9 @@ type LanternGuardUser = {
 export default defineNuxtRouteMiddleware(async () => {
   const auth = useLanternAuth()
 
-  if (auth.loaded.value) return
+  // A resolved-but-anonymous cache (for example immediately after logout)
+  // must not bypass Flask's login redirect on the next protected route.
+  if (auth.loaded.value && auth.user.value) return
 
   if (import.meta.server) {
     // Internal SSR fetches do not inherit the Cloudflare env, so resolve the

@@ -2,6 +2,7 @@
 
 **Historical preparation status (2026-11-24): APPROVED ARCHITECTURE; PREPARATION ONLY. NOT READY OR AUTHORIZED TO DEPLOY.**
 **Current status pointer (2026-11-27):** Phase A Nuxt production activation complete under a one-time owner authorization; final release sign-off and write enablement remain blocked. G3 now uses the owner-approved single-owner policy; see the dated policy note below.
+**Production deployment note (2026-12-13):** the stage-C "OUTSTANDING" text below is a 2026-11-24/25 snapshot and is superseded as a description of production. Production `lantern` serves Nuxt version 53 (`de1a66c6-d26f-46af-988f-ecb6ba3c520d`) at 100% in deployment `053ded69-4ea0-478b-9f0f-aec14e091876`, recorded as built from `f62b0ab`; the owner confirmed a Nuxt homepage response on 2026-12-13. See `docs/PRODUCTION_DEPLOY_DELTA_20261213.md`. No gate status was changed by this pointer.
 This opening note describes the scope of the preparation steps in this record,
 not the complete production state. The separately deployed production media
 Worker is documented in the dated status update below. The dated preparation

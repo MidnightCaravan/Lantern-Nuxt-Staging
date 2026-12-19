@@ -402,6 +402,12 @@ export function createFakeD1(initial: Partial<FakeD1State> = {}, options: FakeD1
         && (paths.includes(String(item.cover ?? '')) || paths.includes(String(item.video_path ?? ''))))
       return found ? { found: 1 } : null
     }
+    if (sql.includes('SELECT 1 AS found FROM works WHERE creator_id = ? AND (cover = ? OR cover = ?)')) {
+      const [creatorId, ...paths] = params
+      const found = state.works.some((item) => item.creator_id === Number(creatorId)
+        && paths.map(String).includes(String(item.cover ?? '')))
+      return found ? { found: 1 } : null
+    }
     if (sql.includes('SELECT 1 AS found FROM works WHERE (creator_id = ? OR status = \'published\')')) {
       const userId = Number(params[0])
       const paths = params.slice(1).map(String)
@@ -522,6 +528,25 @@ export function createFakeD1(initial: Partial<FakeD1State> = {}, options: FakeD1
 
   function all(sqlText: string, params: any[]): any[] {
     const sql = normalize(sqlText)
+    if (sql.startsWith('SELECT creator_id, status FROM works WHERE cover IN')) {
+      const paths = params.map(String)
+      return state.works
+        .filter((work) => paths.includes(String(work.cover ?? '')) || paths.includes(String(work.video_path ?? '')))
+        .map((work) => ({ creator_id: work.creator_id, status: work.status }))
+    }
+    if (sql.startsWith('SELECT w.creator_id, w.status AS work_status, e.status AS episode_status FROM comic_pages p')) {
+      const paths = params.map(String)
+      return state.comicPages.flatMap((page) => {
+        if (!paths.includes(page.image_path)) return []
+        const episode = state.comicEpisodes.find((item) => item.id === page.episode_id)
+        const work = episode ? state.works.find((item) => item.id === episode.work_id) : null
+        return episode && work ? [{
+          creator_id: work.creator_id,
+          work_status: work.status,
+          episode_status: episode.status,
+        }] : []
+      })
+    }
     if (sql.includes('FROM comic_pages JOIN comic_episodes') && sql.includes('comic_episodes.work_id = ?')) {
       const workId = Number(params[0])
       const episodeIds = new Set(state.comicEpisodes.filter((episode) => episode.work_id === workId).map((episode) => episode.id))

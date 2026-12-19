@@ -1,12 +1,14 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   APPROVAL_MODEL,
-  evaluateReleaseGates,
+  REQUIRED_BLOCKERS,
+  REQUIRED_GATES,
   REQUIRED_SIGNOFF_ROLES,
+  evaluateReleaseGates,
 } from '../scripts/release-gate-core.mjs'
 
 const PINNED_SHA = 'f62b0abada1ee5b3ba1b0397ae9bfead1245e9de'
@@ -23,16 +25,21 @@ const openState = {
     G3: { title: 'Explicit sign-off', pass: false, evidence: 'absent' },
   },
   blockers: {
-    B1: { title: 'Production media binding missing', closed: false },
-    B7: { title: 'Rollback rehearsal', closed: false },
+    B1: { title: 'Production media binding missing', closed: false, evidence: 'B1 open' },
+    B2: { title: 'Production migration state inspected', closed: true, evidence: 'verified' },
+    B3: { title: 'Durable rate limits and session parity', closed: true, evidence: 'verified' },
+    B4: { title: 'Legacy scrypt hash parity', closed: true, evidence: 'verified' },
+    B5: { title: 'Legacy Worker remains media origin', closed: true, evidence: 'approved' },
+    B6: { title: 'Release gate check prepared', closed: true, evidence: 'prepared' },
+    B7: { title: 'Rollback rehearsal', closed: false, evidence: 'B7 open' },
   },
 }
 
 const readyState = {
   approvalModel: APPROVAL_MODEL,
   sourceCommit: PINNED_SHA,
-  gates: Object.fromEntries(['G0', 'G1', 'G2', 'G3'].map((id) => [id, { title: id, pass: true, evidence: 'green' }])),
-  blockers: Object.fromEntries(['B1', 'B7'].map((id) => [id, { title: id, closed: true }])),
+  gates: Object.fromEntries(REQUIRED_GATES.map((id) => [id, { title: id, pass: true, evidence: 'green' }])),
+  blockers: Object.fromEntries(REQUIRED_BLOCKERS.map((id) => [id, { title: id, closed: true, evidence: 'verified' }])),
 }
 
 const fullSignoff = {
@@ -66,6 +73,47 @@ describe('release gate evaluation', () => {
 
   it('passes only with all gates, closed blockers, and complete single-owner sign-off', () => {
     expect(evaluateReleaseGates(readyState, fullSignoff)).toEqual([])
+  })
+
+  it('requires every mandatory gate and blocker record instead of accepting an empty object', () => {
+    const problems = evaluateReleaseGates({
+      approvalModel: APPROVAL_MODEL,
+      sourceCommit: PINNED_SHA,
+      gates: {},
+      blockers: {},
+    }, fullSignoff)
+
+    for (const id of [...REQUIRED_GATES, ...REQUIRED_BLOCKERS]) {
+      expect(problems, id).toContain(`${id}: required ${id.startsWith('G') ? 'gate' : 'blocker'} record is missing`)
+    }
+  })
+
+  it('rejects malformed and incomplete gate or blocker records', () => {
+    const malformed = JSON.parse(JSON.stringify(readyState))
+    malformed.gates.G0 = 'not-an-object'
+    malformed.gates.G1.evidence = '   '
+    malformed.blockers.B1 = null
+    malformed.blockers.B2.title = ''
+
+    const problems = evaluateReleaseGates(malformed, fullSignoff)
+
+    expect(problems.some((item: string) => item.includes('G0: gate record must be an object'))).toBe(true)
+    expect(problems.some((item: string) => item.includes('G1: gate evidence is required'))).toBe(true)
+    expect(problems.some((item: string) => item.includes('B1: blocker record must be an object'))).toBe(true)
+    expect(problems.some((item: string) => item.includes('B2: blocker title is required'))).toBe(true)
+  })
+
+  it('rejects missing gates and blockers objects entirely', () => {
+    const problems = evaluateReleaseGates({
+      approvalModel: APPROVAL_MODEL,
+      sourceCommit: PINNED_SHA,
+    }, fullSignoff)
+
+    expect(problems.some((item: string) => item.includes('release state gates must be an object'))).toBe(true)
+    expect(problems.some((item: string) => item.includes('release state blockers must be an object'))).toBe(true)
+    for (const id of [...REQUIRED_GATES, ...REQUIRED_BLOCKERS]) {
+      expect(problems.some((item: string) => item.startsWith(`${id}: required`))).toBe(true)
+    }
   })
 
   it('rejects a sign-off for a different commit', () => {
@@ -198,6 +246,73 @@ describe('release gate evaluation', () => {
       expect(output).toContain('Lantern release gates: READY.')
       expect(output).not.toContain('does not match pinned release commit')
       expect(output).not.toContain(head)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('fails release:check when release state or sign-off is a symlink or non-regular file', () => {
+    for (const [fileName, label] of [
+      ['release-gates.json', 'release state'],
+      ['release-signoff.json', 'release sign-off'],
+    ] as const) {
+      for (const variant of ['symlink', 'directory'] as const) {
+        const root = mkdtempSync(path.join(tmpdir(), 'lantern-release-gate-file-type-'))
+        try {
+          const docs = path.join(root, 'docs')
+          mkdirSync(docs)
+          writeFileSync(path.join(docs, 'release-gates.json'), `${JSON.stringify(readyState, null, 2)}\n`)
+          writeFileSync(path.join(docs, 'release-signoff.json'), `${JSON.stringify(fullSignoff, null, 2)}\n`)
+
+          const target = path.join(docs, fileName)
+          if (variant === 'symlink') {
+            const linkedContent = path.join(docs, `target-${fileName}`)
+            writeFileSync(linkedContent, readFileSync(target))
+            rmSync(target)
+            symlinkSync(linkedContent, target)
+          } else {
+            rmSync(target)
+            mkdirSync(target)
+          }
+
+          const result = spawnSync(process.execPath, [GATE_SCRIPT], { cwd: root, encoding: 'utf8' })
+          const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`
+          expect(result.status, `${label} ${variant}`).not.toBe(0)
+          expect(output, `${label} ${variant}`).toContain(`${label}:`)
+          expect(output, `${label} ${variant}`).toMatch(
+            variant === 'symlink' ? /must be a regular file, not a symbolic link/ : /must be a regular file/,
+          )
+          expect(output).not.toContain('Lantern release gates: READY.')
+        } finally {
+          rmSync(root, { recursive: true, force: true })
+        }
+      }
+    }
+  })
+
+  it('fails release:check when any mandatory gate or blocker is removed', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'lantern-release-gate-required-'))
+
+    try {
+      mkdirSync(path.join(root, 'docs'))
+      writeFileSync(path.join(root, 'package.json'), `${JSON.stringify({
+        name: 'lantern-release-gate-required-fixture',
+        private: true,
+        scripts: { 'release:check': `node ${JSON.stringify(GATE_SCRIPT)}` },
+      }, null, 2)}\n`)
+      writeFileSync(path.join(root, 'docs', 'release-signoff.json'), `${JSON.stringify(fullSignoff, null, 2)}\n`)
+
+      for (const id of [...REQUIRED_GATES, ...REQUIRED_BLOCKERS]) {
+        const state = JSON.parse(JSON.stringify(readyState))
+        if (id.startsWith('G')) delete state.gates[id]
+        else delete state.blockers[id]
+        writeFileSync(path.join(root, 'docs', 'release-gates.json'), `${JSON.stringify(state, null, 2)}\n`)
+
+        const result = spawnSync('npm', ['run', 'release:check'], { cwd: root, encoding: 'utf8' })
+        const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`
+        expect(result.status, `${id} removal must fail release:check`).not.toBe(0)
+        expect(output, `${id} removal reason`).toContain(`${id}: required`)
+      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

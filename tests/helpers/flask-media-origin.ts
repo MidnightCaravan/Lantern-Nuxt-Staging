@@ -23,14 +23,14 @@ function text(body: string, status: number, headers: Record<string, string> = {}
 
 export type MediaOrigin = {
   fetch: (request: Request) => Promise<Response>
-  calls: Array<{ url: string; method: string; range: string | null }>
+  calls: Array<{ url: string; method: string; range: string | null; headers: Headers }>
 }
 
 export function createFlaskMediaOrigin(bucket: FakeR2): MediaOrigin {
   const calls: MediaOrigin['calls'] = []
 
   const fetch = async (request: Request): Promise<Response> => {
-    calls.push({ url: request.url, method: request.method, range: request.headers.get('range') })
+    calls.push({ url: request.url, method: request.method, range: request.headers.get('range'), headers: new Headers(request.headers) })
 
     const url = new URL(request.url)
     // Scope boundary of the rehearsal media Worker: non-media paths return an

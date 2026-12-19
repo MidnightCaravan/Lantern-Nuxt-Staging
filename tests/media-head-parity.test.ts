@@ -17,8 +17,12 @@ const IMAGE_BYTES = 'image-bytes'
 function setup() {
   const bucket = createFakeR2()
   const origin = createFlaskMediaOrigin(bucket)
+  const db = createFakeD1({ works: [
+    { id: 10, creator_id: 7, title: 'Image', description: '', type: 'Novel', status: 'published', cover: `/media/${IMAGE_KEY}`, video_path: null },
+    { id: 11, creator_id: 7, title: 'Video', description: '', type: 'Video', status: 'published', cover: null, video_path: `/media/${VIDEO_KEY}` },
+  ] })
   const env = {
-    ...testEnv(createFakeD1(), createFakeD1(), createFakeR2(), bucket),
+    ...testEnv(db, createFakeD1(), createFakeR2(), bucket),
     LANTERN_MEDIA_ORIGIN: origin,
   }
   return { bucket, origin, env }
@@ -60,7 +64,7 @@ describe('HEAD media handler parity with Flask (h3 web adapter)', () => {
     const result = await head(IMAGE_KEY, env)
     expect(result.status).toBe(200)
     expect(result.headers.get('content-type')).toBe('image/png')
-    expect(result.headers.get('cache-control')).toBe('public, max-age=31536000')
+    expect(result.headers.get('cache-control')).toBe('no-store')
     expect(result.headers.get('accept-ranges')).toBeNull()
     expect(result.headers.get('content-range')).toBeNull()
     expect(origin.calls).toHaveLength(1)
@@ -76,7 +80,7 @@ describe('HEAD media handler parity with Flask (h3 web adapter)', () => {
     expect(result.headers.get('content-type')).toBe('video/mp4')
     expect(result.headers.get('accept-ranges')).toBe('bytes')
     expect(result.headers.get('content-length')).toBe(String(VIDEO_BYTES.length))
-    expect(result.headers.get('cache-control')).toBe('public, max-age=31536000')
+    expect(result.headers.get('cache-control')).toBe('no-store')
   })
 
   it('Handler-level HEAD with a valid Range preserves Content-Length (stripped later by Nitro)', async () => {
@@ -108,6 +112,7 @@ describe('HEAD media handler parity with Flask (h3 web adapter)', () => {
     const result = await head(IMAGE_KEY, env)
     expect(result.status).toBe(404)
     expect(result.headers.get('content-type')).toContain('text/plain')
+    expect(result.headers.get('cache-control')).toBe('no-store')
     expect(result.json).toBeNull()
   })
 
@@ -143,7 +148,7 @@ describe('HEAD media handler parity with Flask (h3 web adapter)', () => {
       title: 'Work',
       description: '',
       type: 'Video',
-      status: 'published',
+      status: 'draft',
       video_path: `/media/${VIDEO_KEY}`,
       cover: `/media/${IMAGE_KEY}`,
       updated_at: '2026-01-01T00:00:00.000Z',
@@ -183,7 +188,7 @@ describe('Final deployed Nitro HEAD response (Cloudflare/node-mock-http adapter)
     expect(response.status).toBe(200)
     expect(response.headers.get('content-type')).toBe('video/mp4')
     expect(response.headers.get('accept-ranges')).toBe('bytes')
-    expect(response.headers.get('cache-control')).toBe('public, max-age=31536000')
+    expect(response.headers.get('cache-control')).toBe('no-store')
     expect(response.headers.get('content-length')).toBeNull()
     expect(await response.text()).toBe('')
   })
@@ -216,6 +221,7 @@ describe('Final deployed Nitro HEAD response (Cloudflare/node-mock-http adapter)
     const response = await deployedHead(IMAGE_KEY, env)
     expect(response.status).toBe(404)
     expect(response.headers.get('content-type')).toContain('text/plain')
+    expect(response.headers.get('cache-control')).toBe('no-store')
     expect(response.headers.get('content-length')).toBeNull()
     expect(await response.text()).toBe('')
   })

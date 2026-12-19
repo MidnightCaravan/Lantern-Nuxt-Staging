@@ -1,13 +1,12 @@
-import { readFile } from 'node:fs/promises'
-import path from 'node:path'
+import { readTrustedJson } from './release-provenance.mjs'
 import { evaluateReleaseGates } from './release-gate-core.mjs'
 
 // Sign-off is bound to the immutable sourceCommit pinned in
 // docs/release-gates.json. The current git HEAD is deliberately not consulted:
 // documentation-only and policy commits must not invalidate an approved build.
-async function readJson(file) {
+function readJson(root, relativePath, label) {
   try {
-    return JSON.parse(await readFile(file, 'utf8'))
+    return readTrustedJson(root, relativePath, label)
   } catch (error) {
     if (error?.code === 'ENOENT') return null
     throw error
@@ -16,12 +15,12 @@ async function readJson(file) {
 
 async function main() {
   const root = process.cwd()
-  const state = await readJson(path.join(root, 'docs/release-gates.json'))
+  const state = readJson(root, 'docs/release-gates.json', 'release state')
   if (!state) {
     console.error('Lantern release gates: docs/release-gates.json is missing.')
     process.exit(1)
   }
-  const signoff = await readJson(path.join(root, 'docs/release-signoff.json'))
+  const signoff = readJson(root, 'docs/release-signoff.json', 'release sign-off')
   const problems = evaluateReleaseGates(state, signoff)
 
   if (problems.length) {

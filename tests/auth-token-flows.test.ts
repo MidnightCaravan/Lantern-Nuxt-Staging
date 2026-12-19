@@ -474,6 +474,32 @@ describe('resend verification', () => {
   })
 })
 
+function gateUserLookup(raw: FakeD1, gate: Promise<void>): FakeD1 {
+  return {
+    state: raw.state,
+    prepare(sql: string) {
+      const statement = raw.prepare(sql)
+      if (!sql.includes('FROM users WHERE lower(email) = ?')) return statement
+      let bound = statement
+      const wrapped: FakeD1Statement = {
+        async first<T = any>() {
+          await gate
+          return bound.first<T>()
+        },
+        all: () => bound.all(),
+        run: () => bound.run(),
+        runSync: () => bound.runSync!(),
+        bind(...params: any[]) {
+          bound = bound.bind(...params)
+          return wrapped
+        },
+      }
+      return wrapped
+    },
+    batch: (statements) => raw.batch(statements),
+  }
+}
+
 describe('password reset requests', () => {
   it('issues a one-hour password reset token without revealing account existence', async () => {
     const fetchMock = stubBrevo()
@@ -511,6 +537,167 @@ describe('password reset requests', () => {
     expect(result.status).toBe(200)
     expect(result.json.message).toBe('If an account matches that email, a reset link has been sent.')
     expect(staging.state.emailTokens).toMatchObject([{ user_id: 7, token_type: 'password_reset', used: 0 }])
+  })
+
+  it('returns the generic response before deferred account lookup, token writes, or email delivery finish', async () => {
+    const fetchMock = stubBrevo()
+    const raw = createFakeD1({ users: [user()], emailTokens: [] })
+    let releaseLookup!: () => void
+    const lookupGate = new Promise<void>((resolve) => { releaseLookup = resolve })
+    const db = gateUserLookup(raw, lookupGate)
+    let scheduled: Promise<unknown> | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+
+    try {
+      const result = await Promise.race([
+        callHandler(forgotHandler, {
+          env: envFor(db),
+          method: 'POST',
+          headers: headers(),
+          body: { email: 'AUTHOR@example.com', csrfToken: TEST_CSRF },
+          waitUntil: (promise) => { scheduled = promise },
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('forgot-password handler awaited background work')), 250)
+        }),
+      ])
+
+      expect(result.status).toBe(200)
+      expect(result.json).toEqual({
+        ok: true,
+        message: 'If an account matches that email, a reset link has been sent.',
+      })
+      expect(scheduled).toBeInstanceOf(Promise)
+      expect(raw.state.emailTokens).toHaveLength(0)
+      expect(fetchMock).not.toHaveBeenCalled()
+
+      releaseLookup()
+      await scheduled
+      const fresh = raw.state.emailTokens.find((item) => item.token_type === 'password_reset' && item.used === 0)
+      expect(fresh).toBeDefined()
+      expect(fresh!.user_id).toBe(7)
+      expect(new Date(fresh!.expires_at).getTime() - Date.now()).toBeLessThanOrEqual(60 * 60 * 1000)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const payload = JSON.parse(String(fetchMock.mock.calls[0]![1]?.body))
+      expect(payload.textContent).toContain('/reset-password/')
+    } finally {
+      releaseLookup()
+      if (timer) clearTimeout(timer)
+    }
+  })
+
+  it('uses the Nitro event context waitUntil fallback when the Cloudflare execution context is unavailable', async () => {
+    const fetchMock = stubBrevo()
+    const staging = createFakeD1({ users: [user()], emailTokens: [] })
+    let scheduled: Promise<unknown> | undefined
+    const result = await callHandler(forgotHandler, {
+      env: envFor(staging),
+      method: 'POST',
+      headers: headers(),
+      body: { email: 'author@example.com', csrfToken: TEST_CSRF },
+      contextWaitUntil: (promise) => { scheduled = promise },
+    })
+
+    expect(result.status).toBe(200)
+    expect(result.json).toEqual({
+      ok: true,
+      message: 'If an account matches that email, a reset link has been sent.',
+    })
+    expect(scheduled).toBeInstanceOf(Promise)
+    await scheduled
+    expect(staging.state.emailTokens).toMatchObject([{ user_id: 7, token_type: 'password_reset', used: 0 }])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('contains deferred background failures without logging the submitted email or reset token', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const sensitiveEmail = 'author@example.com'
+    const sensitiveDetail = 'token-value-that-must-not-be-logged'
+    const raw = createFakeD1({ users: [user()], emailTokens: [] })
+    const failingDb: FakeD1 = {
+      state: raw.state,
+      prepare(sql: string) {
+        const statement = raw.prepare(sql)
+        if (!sql.includes('FROM users WHERE lower(email) = ?')) return statement
+        return {
+          bind(...params: any[]) {
+            const bound = statement.bind(...params)
+            const wrapped: FakeD1Statement = {
+              async first<T = any>() {
+                await Promise.resolve()
+                throw Object.assign(
+                  new Error(`lookup failed for ${sensitiveEmail} ${sensitiveDetail}`),
+                  { name: 'ResetFixtureError' },
+                )
+              },
+              all: () => bound.all(),
+              run: () => bound.run(),
+              runSync: () => bound.runSync!(),
+              bind: (...nextParams: any[]) => bound.bind(...nextParams),
+            }
+            return wrapped
+          },
+          first: () => statement.first(),
+          all: () => statement.all(),
+          run: () => statement.run(),
+          runSync: () => statement.runSync!(),
+        }
+      },
+      batch: (statements) => raw.batch(statements),
+    }
+    let scheduled: Promise<unknown> | undefined
+    const result = await callHandler(forgotHandler, {
+      env: envFor(failingDb),
+      method: 'POST',
+      headers: headers(),
+      body: { email: sensitiveEmail, csrfToken: TEST_CSRF },
+      waitUntil: (promise) => { scheduled = promise },
+    })
+
+    expect(result.status).toBe(200)
+    expect(result.json).toEqual({
+      ok: true,
+      message: 'If an account matches that email, a reset link has been sent.',
+    })
+    expect(scheduled).toBeInstanceOf(Promise)
+    await expect(scheduled).resolves.toBeUndefined()
+    expect(raw.state.emailTokens).toHaveLength(0)
+    expect(errorSpy).toHaveBeenCalledWith(
+      '[Lantern password reset] Background request failed:',
+      { name: 'ResetFixtureError' },
+    )
+    const logged = JSON.stringify(errorSpy.mock.calls)
+    expect(logged).not.toContain(sensitiveEmail)
+    expect(logged).not.toContain(sensitiveDetail)
+  })
+
+  it('awaiting inline rather than discarding work when waitUntil scheduling throws', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const fetchMock = stubBrevo()
+    const staging = createFakeD1({ users: [user()], emailTokens: [] })
+    let attempts = 0
+    const result = await callHandler(forgotHandler, {
+      env: envFor(staging),
+      method: 'POST',
+      headers: headers(),
+      body: { email: 'author@example.com', csrfToken: TEST_CSRF },
+      waitUntil: () => {
+        attempts++
+        throw new Error('scheduling unavailable')
+      },
+    })
+
+    expect(result.status).toBe(200)
+    expect(attempts).toBe(1)
+    expect(staging.state.emailTokens).toMatchObject([{ user_id: 7, token_type: 'password_reset', used: 0 }])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(errorSpy).toHaveBeenCalledWith(
+      '[Lantern password reset] Could not defer background request; awaiting inline:',
+      { name: 'Error' },
+    )
+    const logged = JSON.stringify(errorSpy.mock.calls)
+    expect(logged).not.toContain('author@example.com')
+    expect(logged).not.toContain('/reset-password/')
   })
 })
 
