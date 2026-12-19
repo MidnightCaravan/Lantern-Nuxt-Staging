@@ -81,15 +81,15 @@ from b1_preflight_cache import (  # noqa: E402
     summarize_binding_statuses,
     summarize_worker_cache,
 )
+from b1_preflight_report_storage import (  # noqa: E402
+    open_unique_report,
+    prepare_report_directory,
+)
 
 ACCOUNT_ID = os.environ["ACCOUNT_ID"]
 ZONE_ID = os.environ["ZONE_ID"]
 TOKEN = os.environ["CLOUDFLARE_API_TOKEN"]
 BASE = "https://api.cloudflare.com/client/v4"
-OUT_DIR = ROOT / ".cache" / "b1-cloudflare-preflight"
-OUT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-if OUT_DIR.resolve().parent.parent != ROOT:
-    raise SystemExit("Refusing to write report outside the worktree.")
 
 def get(path):
     """Return (check, result, result_info); never log or persist the raw payload."""
@@ -507,22 +507,25 @@ for worker_name in worker_names:
 
 stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 base_name = f"report-{stamp}"
-for suffix in range(1000):
-    name = base_name + (f"-{suffix}" if suffix else "") + ".json"
-    target = OUT_DIR / name
+OUT_DIR_FD, OUT_DIR = prepare_report_directory(ROOT)
+report_fd = None
+try:
+    report_fd, name = open_unique_report(OUT_DIR_FD, base_name)
+    stream = os.fdopen(report_fd, "w", encoding="utf-8")
+    report_fd = None
+    with stream:
+        json.dump(report, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+finally:
     try:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        break
-    except FileExistsError:
-        continue
-else:
-    raise SystemExit("Could not allocate a unique sanitized report filename.")
-with os.fdopen(fd, "w", encoding="utf-8") as stream:
-    json.dump(report, stream, indent=2, sort_keys=True)
-    stream.write("\n")
+        if report_fd is not None:
+            os.close(report_fd)
+    finally:
+        os.close(OUT_DIR_FD)
 
+target = OUT_DIR / name
 print("Sanitized Cloudflare read-only preflight report written:")
-print(str(target.relative_to(ROOT)))
+print(str(target))
 print("No raw API response or secret value was written.")
 PY
 unset CLOUDFLARE_API_TOKEN
