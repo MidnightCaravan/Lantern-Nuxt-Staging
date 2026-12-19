@@ -15,11 +15,13 @@ import {
   computeSourceTreeHash,
   isValidCommitSha,
   manifestsMatch,
+  readTrustedFile,
   readTrustedJson,
   validateManifestShape,
   validateProductionConfig,
 } from './release-provenance.mjs'
 import {
+  RELEASE_GATE_COMMIT_BEHAVIOR,
   REQUIRED_BLOCKERS,
   REQUIRED_GATES,
   evaluateReleaseGates,
@@ -57,8 +59,35 @@ export function isDeploymentCriticalPath(file) {
     && (deploymentPaths.includes(file) || deploymentPathPatterns.some((pattern) => pattern.test(file)))
 }
 
+// Release-control-critical files construct the artifact, evaluate approval
+// state, or verify a candidate. A control commit may update release records,
+// documentation, tests, or unrelated helpers after the pinned application
+// source, but changes to this explicit trust boundary require a fresh
+// application source pin and owner sign-off before readiness can pass.
+const releaseControlCriticalPaths = new Set([
+  '.github/workflows/verify.yml',
+  'vitest.config.ts',
+  'scripts/parity-coverage.mjs',
+  'scripts/release-build.mjs',
+  'scripts/release-provenance.mjs',
+  'scripts/release-preflight.mjs',
+  'scripts/release-gate.mjs',
+  'scripts/release-gate-core.mjs',
+  'scripts/b1-release-candidate-manifest.mjs',
+  'scripts/b1-cloudflare-readonly-preflight.sh',
+  'scripts/b1_preflight_http.py',
+  'scripts/b1_preflight_cache.py',
+  'scripts/b1_preflight_report_storage.py',
+])
+
+export function isReleaseControlCriticalPath(file) {
+  return typeof file === 'string' && releaseControlCriticalPaths.has(file)
+}
+
 export function isReleaseAffectingPath(file) {
-  return isRuntimeAffectingPath(file) || isDeploymentCriticalPath(file)
+  return isRuntimeAffectingPath(file)
+    || isDeploymentCriticalPath(file)
+    || isReleaseControlCriticalPath(file)
 }
 
 function git(root, args, options = {}) {
@@ -147,27 +176,9 @@ function short(commit) {
   return typeof commit === 'string' ? commit.slice(0, 7) : null
 }
 
-async function readJsonIfPresent(file) {
-  try {
-    return JSON.parse(await readFile(file, 'utf8'))
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null
-    throw error
-  }
-}
-
 function readTrustedJsonIfPresent(root, relativePath, label) {
   try {
     return readTrustedJson(root, relativePath, label)
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null
-    throw error
-  }
-}
-
-async function readTextIfPresent(file) {
-  try {
-    return await readFile(file, 'utf8')
   } catch (error) {
     if (error?.code === 'ENOENT') return null
     throw error
@@ -191,6 +202,15 @@ async function readConfigTextIfPresent(file, label) {
 function parseJsonc(source) {
   if (typeof source !== 'string') return null
   return JSON.parse(source.split('\n').filter((line) => !/^\s*\/\//.test(line)).join('\n'))
+}
+
+function readTrustedTextIfPresent(root, relativePath, label) {
+  try {
+    return readTrustedFile(root, relativePath, label)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null
+    throw error
+  }
 }
 
 async function collectArtifactState(root, applicationSourceCommit) {
@@ -280,8 +300,10 @@ async function collectArtifactState(root, applicationSourceCommit) {
 /**
  * Derives the candidate assessment from the pinned application source commit
  * and the current control checkout. The control commit may legitimately add
- * release records, documentation, tests, or release-control tooling after the
- * immutable application source. It must not be substituted for that source.
+ * release records, documentation, tests, or unrelated helpers after the
+ * immutable application source. It must not be substituted for that source,
+ * and changes to runtime, deployment, or release-control-critical paths after
+ * the source pin require a new source pin and owner sign-off.
  */
 export function assessReleaseReadiness({
   head,
@@ -351,8 +373,14 @@ export function assessReleaseReadiness({
   const committedDeploymentPaths = committedChangeList
     ? committedChangeList.map((change) => change.path).filter((file) => isDeploymentCriticalPath(file))
     : []
+  const committedReleaseControlPaths = committedChangeList
+    ? committedChangeList.map((change) => change.path).filter((file) => isReleaseControlCriticalPath(file))
+    : []
+  const noReleaseControlChangesSinceSource = sourceHistoryInspectionVerified
+    && committedReleaseControlPaths.length === 0
   const noRuntimeAffectingChangesSinceSource = sourceHistoryInspectionVerified
-    && committedChangeList.every((change) => !isReleaseAffectingPath(change.path))
+    && committedRuntimePaths.length === 0
+    && committedDeploymentPaths.length === 0
 
   if (!applicationSourceCommitIsValid) {
     addReason(applicationSourceCommit
@@ -379,6 +407,9 @@ export function assessReleaseReadiness({
   }
   if (sourceHistoryInspectionVerified && committedDeploymentPaths.length) {
     addReason(`deployment-critical changes committed after application source commit ${short(applicationSourceCommit)}: ${committedDeploymentPaths.join(', ')}; a new application source pin and owner sign-off are required`)
+  }
+  if (sourceHistoryInspectionVerified && committedReleaseControlPaths.length) {
+    addReason(`release-control-critical changes committed after application source commit ${short(applicationSourceCommit)}: ${committedReleaseControlPaths.join(', ')}; a new application source pin and owner sign-off are required`)
   }
 
   const signoffCommit = typeof signoff?.commit === 'string' ? signoff.commit : null
@@ -431,6 +462,7 @@ export function assessReleaseReadiness({
     sourceCommitIsAncestor,
     sourceHistoryInspectionVerified,
     noRuntimeAffectingChangesSinceSource,
+    noReleaseControlChangesSinceSource,
     signoffPresent,
     signoffMatchesApplicationSourceCommit,
     candidateArtifactPresent: artifactPresent,
@@ -444,6 +476,7 @@ export function assessReleaseReadiness({
     && sourceCommitIsAncestor
     && sourceHistoryInspectionVerified
     && noRuntimeAffectingChangesSinceSource
+    && noReleaseControlChangesSinceSource
   const newCandidateApprovalRequired = !(signoffApprovesApplicationSource && sourceHistoryIsApproved)
 
   let nextRequiredAction = null
@@ -452,8 +485,8 @@ export function assessReleaseReadiness({
       nextRequiredAction = 'Correct docs/release-gates.json#sourceCommit to a full existing application source commit and record a fresh single-owner sign-off pinned to that commit before release.'
     } else if (!sourceCommitIsAncestor || !sourceHistoryInspectionVerified) {
       nextRequiredAction = `Verify the application source history against control commit ${controlCommit ?? 'commit'} and record a fresh single-owner sign-off pinned to the full application source commit ${applicationSourceCommit} before release.`
-    } else if (!noRuntimeAffectingChangesSinceSource) {
-      nextRequiredAction = 'Pin a new full application source commit containing the approved runtime or deployment changes and record a fresh single-owner sign-off bound to that commit before release.'
+    } else if (!noRuntimeAffectingChangesSinceSource || !noReleaseControlChangesSinceSource) {
+      nextRequiredAction = 'Pin a new full application source commit containing the approved runtime, deployment, or release-control changes and record a fresh single-owner sign-off bound to that commit before release.'
     } else {
       nextRequiredAction = `Record a fresh single-owner sign-off pinned to the full application source commit ${applicationSourceCommit} before release.`
     }
@@ -485,6 +518,8 @@ export function assessReleaseReadiness({
       runtimeAffectingLocalPaths: worktreeEntries?.map((file) => file.path).filter((file) => isRuntimeAffectingPath(file)) ?? [],
       deploymentCriticalCommittedPaths: committedDeploymentPaths,
       deploymentCriticalLocalPaths: worktreeEntries?.map((file) => file.path).filter((file) => isDeploymentCriticalPath(file)) ?? [],
+      releaseControlCriticalCommittedPaths: committedReleaseControlPaths,
+      releaseControlCriticalLocalPaths: worktreeEntries?.map((file) => file.path).filter((file) => isReleaseControlCriticalPath(file)) ?? [],
       committedChangesInspected: sourceHistoryInspectionVerified,
       allOtherCommittedDiffPathsAreRecordedAbove: sourceHistoryInspectionVerified,
       localTestsDocsAndConfigurationAreRecordedByStatusAndSha256: worktreeEntries !== null,
@@ -562,6 +597,20 @@ export async function buildManifest(root, options = {}) {
     path.join(root, 'wrangler.media-release.jsonc'),
     'media release config',
   ))
+  const rootWranglerSource = readTrustedTextIfPresent(
+    root,
+    'wrangler.jsonc',
+    'local verification wrangler config',
+  )
+  const rootWrangler = rootWranglerSource === null ? null : parseJsonc(rootWranglerSource)
+  // Validate the release gate entrypoint through the trusted regular-file
+  // helper as well; evaluation itself imports release-gate-core directly, so
+  // this digest is provenance evidence rather than a substring heuristic.
+  const releaseGateScript = readTrustedTextIfPresent(
+    root,
+    'scripts/release-gate.mjs',
+    'release gate script',
+  )
 
   const controlCommit = git(root, ['rev-parse', 'HEAD']).trim()
   const branch = git(root, ['branch', '--show-current']).trim() || null
@@ -607,11 +656,10 @@ export async function buildManifest(root, options = {}) {
     })
   }
 
-  const rootWrangler = await readJsonIfPresent(path.join(root, 'wrangler.json'))
-  const gateCheckSource = await readTextIfPresent(path.join(root, 'scripts/release-gate.mjs'))
   const artifact = await collectArtifactState(root, applicationSourceCommit)
   const localRuntimeChanges = worktreeFiles.filter((file) => isRuntimeAffectingPath(file.path)).map((file) => file.path)
   const localDeploymentChanges = worktreeFiles.filter((file) => isDeploymentCriticalPath(file.path)).map((file) => file.path)
+  const localReleaseControlChanges = worktreeFiles.filter((file) => isReleaseControlCriticalPath(file.path)).map((file) => file.path)
 
   const manifest = {
     schema: 'lantern-b1-release-candidate-manifest/v1',
@@ -627,9 +675,11 @@ export async function buildManifest(root, options = {}) {
       sourceCommitIsAncestor: sourceHistory.sourceCommitIsAncestor,
       sourceHistoryInspectionVerified: sourceHistory.sourceHistoryInspectionVerified,
       sourceHistoryProblems: sourceHistory.sourceHistoryProblems,
-      effectiveCommitBehavior: gateCheckSource?.includes('rev-parse')
-        ? 'release:check evaluates the pinned docs/release-gates.json and sign-off without substituting the current HEAD'
-        : 'release-gate behavior could not be inspected; verify docs/release-gates.json sourceCommit directly',
+      effectiveCommitBehavior: RELEASE_GATE_COMMIT_BEHAVIOR,
+      entrypoint: {
+        path: 'scripts/release-gate.mjs',
+        sha256: releaseGateScript === null ? null : sha256(Buffer.from(releaseGateScript)),
+      },
       signoffPresent: signoff !== null,
       signoffCommit: typeof signoff?.commit === 'string' ? signoff.commit : null,
       gates: Object.fromEntries(Object.entries(releaseState.gates ?? {}).map(([id, gate]) => [id, { pass: gate.pass, blockers: gate.blockers ?? [] }])),
@@ -736,6 +786,9 @@ export async function buildManifest(root, options = {}) {
   }
   if (localDeploymentChanges.length !== manifest.releaseReadinessAssessment.sourceChangesToReconcile.deploymentCriticalLocalPaths.length) {
     throw new Error('release readiness assessment did not record every local deployment-critical change')
+  }
+  if (localReleaseControlChanges.length !== manifest.releaseReadinessAssessment.sourceChangesToReconcile.releaseControlCriticalLocalPaths.length) {
+    throw new Error('release readiness assessment did not record every local release-control-critical change')
   }
 
   return manifest

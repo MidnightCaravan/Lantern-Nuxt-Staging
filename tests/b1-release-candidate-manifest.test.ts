@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -7,10 +8,12 @@ import {
   assessReleaseReadiness,
   isDeploymentCriticalPath,
   isReleaseAffectingPath,
+  isReleaseControlCriticalPath,
   isRuntimeAffectingPath,
   buildManifest,
   writeManifest,
 } from '../scripts/b1-release-candidate-manifest.mjs'
+import { RELEASE_GATE_COMMIT_BEHAVIOR } from '../scripts/release-gate-core.mjs'
 import { buildRelease } from '../scripts/release-build.mjs'
 import {
   APPROVED_A1_MEDIA_CONFIG,
@@ -74,6 +77,22 @@ function createReadyControlRepo() {
 const BASE_SOURCE_COMMIT = '1111111111111111111111111111111111111111'
 const BASE_CONTROL_COMMIT = '2222222222222222222222222222222222222222'
 
+const releaseControlClassifierPaths = [
+  '.github/workflows/verify.yml',
+  'vitest.config.ts',
+  'scripts/parity-coverage.mjs',
+  'scripts/release-build.mjs',
+  'scripts/release-provenance.mjs',
+  'scripts/release-preflight.mjs',
+  'scripts/release-gate.mjs',
+  'scripts/release-gate-core.mjs',
+  'scripts/b1-release-candidate-manifest.mjs',
+  'scripts/b1-cloudflare-readonly-preflight.sh',
+  'scripts/b1_preflight_http.py',
+  'scripts/b1_preflight_cache.py',
+  'scripts/b1_preflight_report_storage.py',
+]
+
 const baseAssessmentInput = {
   head: BASE_CONTROL_COMMIT,
   controlCommit: BASE_CONTROL_COMMIT,
@@ -124,9 +143,73 @@ describe('B1 release candidate manifest assessment', () => {
     expect(isDeploymentCriticalPath('lantern-media-release/pyproject.toml')).toBe(true)
     expect(isDeploymentCriticalPath('lantern-media-release/pylock.toml')).toBe(true)
     expect(isDeploymentCriticalPath('migrations/0004_video_upload.sql')).toBe(true)
-    expect(isReleaseAffectingPath('scripts/release-build.mjs')).toBe(false)
+    for (const file of releaseControlClassifierPaths) {
+      expect(isReleaseControlCriticalPath(file), file).toBe(true)
+      expect(isReleaseAffectingPath(file), file).toBe(true)
+    }
+    expect(isReleaseControlCriticalPath('scripts/release-control-only.mjs')).toBe(false)
+    expect(isReleaseAffectingPath('scripts/release-control-only.mjs')).toBe(false)
     expect(isReleaseAffectingPath('docs/release-gates.json')).toBe(false)
     expect(isReleaseAffectingPath('tests/release-build.test.ts')).toBe(false)
+  })
+
+  it('classifies runtime, deployment, release-control, and ordinary control-only commits independently', () => {
+    const cases = [
+      {
+        label: 'runtime-only',
+        file: 'app/pages/runtime-only.vue',
+        noRuntime: false,
+        noReleaseControl: true,
+        newCandidateApprovalRequired: true,
+        status: 'blocked',
+        nextAction: /runtime/,
+      },
+      {
+        label: 'deployment-only',
+        file: 'migrations/0004_video_upload.sql',
+        noRuntime: false,
+        noReleaseControl: true,
+        newCandidateApprovalRequired: true,
+        status: 'blocked',
+        nextAction: /deployment/,
+      },
+      {
+        label: 'release-control-only',
+        file: 'scripts/release-gate.mjs',
+        noRuntime: true,
+        noReleaseControl: false,
+        newCandidateApprovalRequired: true,
+        status: 'blocked',
+        nextAction: /release-control/,
+      },
+      {
+        label: 'ordinary control-only',
+        file: 'docs/control-only.md',
+        noRuntime: true,
+        noReleaseControl: true,
+        newCandidateApprovalRequired: false,
+        status: 'ready',
+        nextAction: null,
+      },
+    ] as const
+
+    for (const testCase of cases) {
+      const assessment = assessReleaseReadiness({
+        ...baseAssessmentInput,
+        committedChanges: [{ status: 'M', path: testCase.file }],
+      })
+      expect(assessment.conditions.noRuntimeAffectingChangesSinceSource, testCase.label).toBe(testCase.noRuntime)
+      expect(assessment.conditions.noReleaseControlChangesSinceSource, testCase.label).toBe(testCase.noReleaseControl)
+      expect(assessment.status, testCase.label).toBe(testCase.status)
+      expect(assessment.exactDeployableIdentity, testCase.label)
+        .toBe(testCase.status === 'ready' ? BASE_SOURCE_COMMIT : null)
+      expect(assessment.newCandidateApprovalRequired, testCase.label).toBe(testCase.newCandidateApprovalRequired)
+      if (testCase.nextAction) {
+        expect(assessment.nextRequiredAction, testCase.label).toMatch(testCase.nextAction)
+      } else {
+        expect(assessment.nextRequiredAction, testCase.label).toBeNull()
+      }
+    }
   })
 
   it('accepts a clean control commit that records release gates and sign-off for an earlier application source commit', async () => {
@@ -153,6 +236,8 @@ describe('B1 release candidate manifest assessment', () => {
     expect(manifest.releaseGate.sourceCommitExists).toBe(true)
     expect(manifest.releaseGate.sourceCommitIsAncestor).toBe(true)
     expect(manifest.releaseGate.sourceHistoryInspectionVerified).toBe(true)
+    expect(manifest.releaseGate.effectiveCommitBehavior).toBe(RELEASE_GATE_COMMIT_BEHAVIOR)
+    expect(manifest.releaseGate.effectiveCommitBehavior).not.toMatch(/could not be inspected/)
     expect(manifest.committedChangesSinceApplicationSource.historyInspectionVerified).toBe(true)
     expect(manifest.committedChangesSinceApplicationSource.files.map((file) => file.path).sort()).toEqual([
       'docs/control-only.md',
@@ -173,6 +258,7 @@ describe('B1 release candidate manifest assessment', () => {
     expect(assessment.conditions.sourceCommitIsAncestor).toBe(true)
     expect(assessment.conditions.sourceHistoryInspectionVerified).toBe(true)
     expect(assessment.conditions.noRuntimeAffectingChangesSinceSource).toBe(true)
+    expect(assessment.conditions.noReleaseControlChangesSinceSource).toBe(true)
     expect(assessment.conditions.signoffMatchesApplicationSourceCommit).toBe(true)
     expect(assessment.conditions.candidateArtifactMatchesApplicationSourceCommit).toBe(true)
     expect(assessment.conditions.candidateArtifactIntegrityVerified).toBe(true)
@@ -274,6 +360,66 @@ describe('B1 release candidate manifest assessment', () => {
           .rejects.toThrow(new RegExp(`${label} must be a regular file; symbolic links are not permitted`))
         expect(existsSync(path.join(repo.root, '.cache', 'b1-release-candidate-manifest.json'))).toBe(false)
       }
+    }
+  })
+
+  it('rejects symlinked or non-regular local verification wrangler configs and reads trusted JSONC once valid', async () => {
+    const validRepo = createManifestRepo()
+    writeFileSync(
+      path.join(validRepo.root, 'wrangler.jsonc'),
+      '// local verification config\n{"name":"local-test","d1_databases":[{"remote":true}],"r2_buckets":[{"remote":false}]}\n',
+    )
+    const valid = await buildManifest(validRepo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+    expect(valid.deploymentConfiguration.localVerificationWrangler).toMatchObject({
+      name: 'local-test',
+      remoteD1: true,
+      remoteR2: false,
+      classification: 'local-only config; does not select production release configuration',
+    })
+
+    for (const variant of ['symlink', 'directory'] as const) {
+      const repo = createManifestRepo()
+      const configPath = path.join(repo.root, 'wrangler.jsonc')
+      if (variant === 'symlink') {
+        const target = path.join(repo.root, 'docs', 'local-wrangler.jsonc')
+        writeFileSync(target, '{"name":"outside"}\n')
+        symlinkSync(target, configPath)
+      } else {
+        mkdirSync(configPath)
+      }
+
+      await expect(buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' }))
+        .rejects.toThrow(/local verification wrangler config: must be a regular file/)
+    }
+  })
+
+  it('records the trusted release gate entrypoint digest and rejects symlinked or non-regular entrypoints', async () => {
+    const validRepo = createManifestRepo()
+    const gateSource = '// trusted release gate entrypoint\nexport {}\n'
+    mkdirSync(path.join(validRepo.root, 'scripts'), { recursive: true })
+    writeFileSync(path.join(validRepo.root, 'scripts', 'release-gate.mjs'), gateSource)
+    const valid = await buildManifest(validRepo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+    expect(valid.releaseGate.effectiveCommitBehavior).toBe(RELEASE_GATE_COMMIT_BEHAVIOR)
+    expect(valid.releaseGate.entrypoint).toEqual({
+      path: 'scripts/release-gate.mjs',
+      sha256: createHash('sha256').update(gateSource).digest('hex'),
+    })
+
+    for (const variant of ['symlink', 'directory'] as const) {
+      const repo = createManifestRepo()
+      const scriptsDirectory = path.join(repo.root, 'scripts')
+      mkdirSync(scriptsDirectory, { recursive: true })
+      const gatePath = path.join(scriptsDirectory, 'release-gate.mjs')
+      if (variant === 'symlink') {
+        const target = path.join(repo.root, 'docs', 'release-gate-target.mjs')
+        writeFileSync(target, '// outside target\n')
+        symlinkSync(target, gatePath)
+      } else {
+        mkdirSync(gatePath)
+      }
+
+      await expect(buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' }))
+        .rejects.toThrow(/release gate script: must be a regular file/)
     }
   })
 
@@ -563,10 +709,12 @@ describe('B1 release candidate manifest assessment', () => {
     expect(manifest.releaseGate.sourceHistoryInspectionVerified).toBe(true)
     expect(assessment.conditions.sourceCommitIsAncestor).toBe(true)
     expect(assessment.conditions.sourceHistoryInspectionVerified).toBe(true)
+    expect(assessment.conditions.noReleaseControlChangesSinceSource).toBe(true)
     expect(assessment.conditions.noRuntimeAffectingChangesSinceSource).toBe(false)
     expect(assessment.status).toBe('blocked')
     expect(assessment.exactDeployableIdentity).toBeNull()
     expect(assessment.newCandidateApprovalRequired).toBe(true)
+    expect(assessment.nextRequiredAction).toContain('runtime')
     expect(assessment.sourceChangesToReconcile.runtimeAffectingCommittedPaths)
       .toEqual(expect.arrayContaining(runtimeFiles))
     expect(reasons).toMatch(/runtime-affecting changes committed after application source commit/)
@@ -616,12 +764,61 @@ describe('B1 release candidate manifest assessment', () => {
       const reasons = assessment.reasons.join('\n')
 
       expect(assessment.conditions.noRuntimeAffectingChangesSinceSource, file).toBe(false)
+      expect(assessment.conditions.noReleaseControlChangesSinceSource, file).toBe(true)
       expect(assessment.status, file).toBe('blocked')
       expect(assessment.exactDeployableIdentity, file).toBeNull()
       expect(assessment.newCandidateApprovalRequired, file).toBe(true)
+      expect(assessment.nextRequiredAction, file).toContain('deployment')
       expect(assessment.sourceChangesToReconcile.deploymentCriticalCommittedPaths, file).toContain(file)
       expect(reasons, file).toMatch(/deployment-critical changes committed after application source commit/)
       expect(reasons, file).toContain(file)
+    }
+  })
+
+  it('blocks release-control-critical changes committed after the pinned source', async () => {
+    const repo = createManifestRepo()
+    const sourceCommit = repo.sourceCommit
+    createCandidateArtifact(repo.root, sourceCommit)
+    const releaseControlFiles = [
+      'scripts/release-build.mjs',
+      'scripts/release-gate.mjs',
+      '.github/workflows/verify.yml',
+    ]
+    for (const file of releaseControlFiles) {
+      const absolute = path.join(repo.root, file)
+      mkdirSync(path.dirname(absolute), { recursive: true })
+      writeFileSync(absolute, '// changed release-control tooling\n')
+    }
+    commitReleaseControls(repo, { sourceCommit })
+
+    const manifest = await buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+    const assessment = manifest.releaseReadinessAssessment
+    const reasons = assessment.reasons.join('\n')
+
+    expect(assessment.conditions.noReleaseControlChangesSinceSource).toBe(false)
+    expect(assessment.conditions.noRuntimeAffectingChangesSinceSource).toBe(true)
+    expect(assessment.status).toBe('blocked')
+    expect(assessment.exactDeployableIdentity).toBeNull()
+    expect(assessment.newCandidateApprovalRequired).toBe(true)
+    expect(assessment.nextRequiredAction).toContain('release-control')
+    expect(assessment.sourceChangesToReconcile.releaseControlCriticalCommittedPaths)
+      .toEqual(expect.arrayContaining(releaseControlFiles))
+    expect(reasons).toMatch(/release-control-critical changes committed after application source commit/)
+    for (const file of releaseControlFiles) expect(reasons).toContain(file)
+
+    for (const file of releaseControlClassifierPaths) {
+      const direct = assessReleaseReadiness({
+        ...baseAssessmentInput,
+        committedChanges: [{ status: 'M', path: file }],
+      })
+      expect(direct.conditions.noReleaseControlChangesSinceSource, file).toBe(false)
+      expect(direct.conditions.noRuntimeAffectingChangesSinceSource, file).toBe(true)
+      expect(direct.status, file).toBe('blocked')
+      expect(direct.exactDeployableIdentity, file).toBeNull()
+      expect(direct.newCandidateApprovalRequired, file).toBe(true)
+      expect(direct.nextRequiredAction, file).toContain('release-control')
+      expect(direct.sourceChangesToReconcile.releaseControlCriticalCommittedPaths, file).toEqual([file])
+      expect(direct.reasons.join('\n'), file).toMatch(/release-control-critical changes committed after application source commit/)
     }
   })
 

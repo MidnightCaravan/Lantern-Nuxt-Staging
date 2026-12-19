@@ -705,6 +705,8 @@ describe('B1 preflight binding metadata completeness', () => {
 describe('B1 preflight script structure', () => {
   it('imports the shared evaluator and keeps the GET-only metadata allowlist', () => {
     const script = readFileSync(SCRIPT_PATH, 'utf8')
+    const httpBoundary = readFileSync(path.resolve(process.cwd(), 'scripts/b1_preflight_http.py'), 'utf8')
+    expect(script).toContain('from b1_preflight_http import')
     expect(script).toContain('from b1_preflight_cache import')
     expect(script).toContain('summarize_worker_cache(')
     expect(script).toContain('summarize_version_cache(')
@@ -725,11 +727,15 @@ describe('B1 preflight script structure', () => {
     expect(script).not.toContain('/d1/database/')
     expect(script).not.toContain('/r2/buckets/lantern-media/objects')
     expect(script).not.toContain('/secrets')
+    expect(httpBoundary).not.toContain('/d1/database/')
+    expect(httpBoundary).not.toContain('/r2/buckets/lantern-media/objects')
+    expect(httpBoundary).not.toContain('/secrets')
 
     const embedded = script.split("python3 - <<'PY'")[1].split('\nPY')[0]
-    const methods = embedded.match(/method="[A-Z]+"/g) ?? []
+    const methods = httpBoundary.match(/method="[A-Z]+"/g) ?? []
     expect(methods.length).toBeGreaterThan(0)
     expect(methods.every((method) => method === 'method="GET"')).toBe(true)
+    expect(embedded).toContain('fetch_metadata_json(path, TOKEN, ACCOUNT_ID, ZONE_ID, opener=OPENER)')
 
     execFileSync('python3', ['-c', 'import ast, sys; ast.parse(sys.stdin.read())'], {
       input: embedded,

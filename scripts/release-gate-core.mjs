@@ -3,6 +3,10 @@ export const REQUIRED_SIGNOFF_ROLES = ['applicationOwner']
 export const REQUIRED_GATES = ['G0', 'G1', 'G2', 'G3']
 export const REQUIRED_BLOCKERS = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7']
 
+// Approval evaluation consults the pinned application sourceCommit in release
+// state and its sign-off only; it never substitutes the control checkout HEAD.
+export const RELEASE_GATE_COMMIT_BEHAVIOR = 'pinned application sourceCommit from docs/release-gates.json; control commit HEAD is not substituted'
+
 const FULL_SOURCE_COMMIT = /^[0-9a-f]{40}$/
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
 

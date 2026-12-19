@@ -140,6 +140,7 @@ describe('A1 production media Worker', () => {
 
   it('reports cache and ingress evidence limits without widening the Cloudflare preflight allowlist', async () => {
     const script = await read('scripts/b1-cloudflare-readonly-preflight.sh')
+    const httpBoundary = await read('scripts/b1_preflight_http.py')
     expect(script).toContain('worker_routes_for_supplied_zone')
     expect(script).toContain('matching_routes_status')
     expect(script).toContain('worker_custom_domains')
@@ -151,20 +152,27 @@ describe('A1 production media Worker', () => {
     expect(script).not.toContain('/workers/scripts/lantern/secrets')
     expect(script).not.toContain('/d1/database/')
     expect(script).not.toContain('/r2/buckets/lantern-media/objects')
+    expect(httpBoundary).not.toContain('/workers/scripts/lantern/secrets')
+    expect(httpBoundary).not.toContain('/d1/database/')
+    expect(httpBoundary).not.toContain('/r2/buckets/lantern-media/objects')
   })
 
   it('inspects only the metadata-only version list and keeps GET-only, UNVERIFIED semantics', async () => {
     const script = await read('scripts/b1-cloudflare-readonly-preflight.sh')
     const cacheHelpers = await read('scripts/b1_preflight_cache.py')
+    const httpBoundary = await read('scripts/b1_preflight_http.py')
     const embedded = script.split("python3 - <<'PY'")[1] ?? ''
 
     // Version metadata comes from the list endpoint that accepts Workers
     // Metadata Read-Only; the per-version detail endpoint is excluded because
     // it requires Workers Content Read-Only and can return module code.
     expect(embedded).toContain('/versions?per_page=100')
+    expect(httpBoundary).toContain('versions\\?per_page=100')
     expect(embedded).not.toContain('versions/{version_id}')
     expect(embedded).not.toContain('versions/[A-Za-z0-9-]+')
     expect(embedded).not.toContain('include=modules')
+    expect(httpBoundary).not.toContain('versions/{version_id}')
+    expect(httpBoundary).not.toContain('include=modules')
 
     // Workers Cache is read from the documented metadata fields only.
     expect(embedded).toContain('cache_options')
@@ -179,7 +187,8 @@ describe('A1 production media Worker', () => {
     expect(embedded).toContain('other_account_zones_are_UNVERIFIED')
 
     // Every request remains GET-only.
-    const methods = embedded.match(/method="[A-Z]+"/g) ?? []
+    expect(embedded).toContain('fetch_metadata_json(path, TOKEN, ACCOUNT_ID, ZONE_ID, opener=OPENER)')
+    const methods = httpBoundary.match(/method="[A-Z]+"/g) ?? []
     expect(methods.length).toBeGreaterThan(0)
     expect(methods.every((method) => method === 'method="GET"')).toBe(true)
 
@@ -190,6 +199,9 @@ describe('A1 production media Worker', () => {
     expect(embedded).not.toContain('/d1/database/')
     expect(embedded).not.toContain('/r2/buckets/lantern-media/objects')
     expect(embedded).not.toContain('/secrets')
+    expect(httpBoundary).not.toContain('/d1/database/')
+    expect(httpBoundary).not.toContain('/r2/buckets/lantern-media/objects')
+    expect(httpBoundary).not.toContain('/secrets')
   })
 
   it('does not declare a direct public ingress for the key-only media Worker', async () => {

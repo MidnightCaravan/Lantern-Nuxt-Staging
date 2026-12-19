@@ -65,15 +65,16 @@ import datetime
 import json
 import os
 import pathlib
-import re
 import sys
-import urllib.error
 import urllib.parse
-import urllib.request
 
 ROOT = pathlib.Path.cwd().resolve()
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "scripts"))
+from b1_preflight_http import (  # noqa: E402
+    build_metadata_opener,
+    fetch_metadata_json,
+)
 from b1_preflight_cache import (  # noqa: E402
     binding_status,
     complete_bindings_or_none,
@@ -94,52 +95,11 @@ from b1_preflight_report_storage import (  # noqa: E402
 ACCOUNT_ID = os.environ["ACCOUNT_ID"]
 ZONE_ID = os.environ["ZONE_ID"]
 TOKEN = os.environ["CLOUDFLARE_API_TOKEN"]
-BASE = "https://api.cloudflare.com/client/v4"
+OPENER = build_metadata_opener()
 
 def get(path):
     """Return (check, result, result_info); never log or persist the raw payload."""
-    allowed = (
-        re.fullmatch(rf"/accounts/{re.escape(ACCOUNT_ID)}/workers/scripts/(lantern|lantern-media)/(deployments\?per_page=100|settings|subdomain)", path)
-        # Metadata-only version list. The per-version detail endpoint is
-        # deliberately excluded: it requires Workers Content Read-Only and can
-        # return module code. Pagination is bounded to 20 pages by the caller.
-        or re.fullmatch(r"/accounts/" + re.escape(ACCOUNT_ID) + r"/workers/workers/(lantern|lantern-media)/versions\?per_page=100(?:&page=[1-9][0-9]{0,2})?", path)
-        or re.fullmatch(rf"/accounts/{re.escape(ACCOUNT_ID)}/r2/buckets/lantern-media/domains/(managed|custom)", path)
-        or (ZONE_ID and re.fullmatch(rf"/zones/{re.escape(ZONE_ID)}/workers/routes", path))
-    )
-    if not allowed:
-        raise ValueError("Request path is outside the explicit metadata endpoint allowlist")
-    request = urllib.request.Request(
-        BASE + path,
-        headers={"Authorization": "Bearer " + TOKEN, "Accept": "application/json"},
-        method="GET",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=25) as response:
-            status = response.status
-            raw = response.read(4 * 1024 * 1024 + 1)
-        if len(raw) > 4 * 1024 * 1024:
-            return {"http_status": status, "ok": False, "error": "response_too_large"}, None, None
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            return {"http_status": status, "ok": False, "error": "unexpected_response_shape"}, None, None
-        if not data.get("success", False):
-            codes = [e.get("code") for e in data.get("errors", []) if isinstance(e, dict) and isinstance(e.get("code"), int)]
-            return {"http_status": status, "ok": False, "cloudflare_error_codes": codes[:10]}, None, None
-        info = data.get("result_info")
-        return {"http_status": status, "ok": True}, data.get("result"), info if isinstance(info, dict) else None
-    except urllib.error.HTTPError as error:
-        # Never include response text: only status and numeric API codes are
-        # retained, so no server-provided content can enter the report.
-        codes = []
-        try:
-            body = json.loads(error.read(1024 * 1024))
-            codes = [e.get("code") for e in body.get("errors", []) if isinstance(e, dict) and isinstance(e.get("code"), int)]
-        except Exception:
-            pass
-        return {"http_status": error.code, "ok": False, "cloudflare_error_codes": codes[:10]}, None, None
-    except Exception as error:
-        return {"http_status": None, "ok": False, "error": type(error).__name__}, None, None
+    return fetch_metadata_json(path, TOKEN, ACCOUNT_ID, ZONE_ID, opener=OPENER)
 
 def safe_binding(binding):
     if not isinstance(binding, dict):
