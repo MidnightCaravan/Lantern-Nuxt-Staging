@@ -1,9 +1,22 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto'
-import { readFile, mkdir, writeFile, stat } from 'node:fs/promises'
+import { readFile, mkdir, open, realpath, stat, lstat } from 'node:fs/promises'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import {
+  ARTIFACT_DIRECTORY,
+  ARTIFACT_MANIFEST_NAME,
+  MEDIA_RELEASE_CONFIG_PATH,
+  RELEASE_CONFIG_PATH,
+  collectDeterministicFiles,
+  computeArtifactHash,
+  computeFileHash,
+  computeSourceTreeHash,
+  manifestsMatch,
+  validateManifestShape,
+  validateProductionConfig,
+} from './release-provenance.mjs'
 import {
   REQUIRED_BLOCKERS,
   REQUIRED_GATES,
@@ -66,18 +79,15 @@ function parseJsonc(source) {
 }
 
 async function collectArtifactState(root, head) {
-  const relativePath = '.output/release-manifest.json'
+  const relativePath = ARTIFACT_DIRECTORY + '/' + ARTIFACT_MANIFEST_NAME
+  const manifestPath = path.join(root, relativePath)
+  let manifest
   try {
-    const manifest = JSON.parse(await readFile(path.join(root, relativePath), 'utf8'))
-    return {
-      path: relativePath,
-      present: true,
-      sourceCommit: typeof manifest?.sourceCommit === 'string' ? manifest.sourceCommit : null,
-      buildId: typeof manifest?.buildId === 'string' ? manifest.buildId : null,
-      artifactDirectory: typeof manifest?.artifactDirectory === 'string' ? manifest.artifactDirectory : null,
-      matchesHead: manifest?.sourceCommit === head,
-      problem: null,
+    const manifestStat = await lstat(manifestPath)
+    if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+      throw new Error('candidate release manifest must be a regular file; symlinks are not permitted')
     }
+    manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
   } catch (error) {
     const missing = error?.code === 'ENOENT'
     return {
@@ -87,8 +97,72 @@ async function collectArtifactState(root, head) {
       buildId: null,
       artifactDirectory: null,
       matchesHead: false,
+      integrityVerified: false,
+      integrityProblems: [missing ? 'candidate release manifest is missing' : (error?.message ?? 'unreadable_or_invalid_json')],
       problem: missing ? 'missing' : 'unreadable_or_invalid_json',
     }
+  }
+
+  const integrityProblems = validateManifestShape(manifest, { expectedArtifactDirectory: ARTIFACT_DIRECTORY })
+  const addProblem = (message) => {
+    if (!integrityProblems.includes(message)) integrityProblems.push(message)
+  }
+  const artifactRoot = path.join(root, ARTIFACT_DIRECTORY)
+
+  try {
+    const actual = computeArtifactHash(artifactRoot)
+    if (manifest.artifactHash !== actual.artifactHash) {
+      addProblem('artifact hash does not match the files currently in .output')
+    }
+    if (manifest.artifactFileCount !== actual.fileCount) {
+      addProblem('artifact file count does not match the release manifest')
+    }
+    if (manifest.artifactByteCount !== actual.byteCount) {
+      addProblem('artifact byte count does not match the release manifest')
+    }
+
+    const actualFiles = collectDeterministicFiles(artifactRoot, {
+      excludedPaths: [ARTIFACT_MANIFEST_NAME],
+      label: 'candidate artifact',
+    })
+    if (!manifestsMatch(manifest.artifactFiles, actualFiles)) {
+      addProblem('per-file artifact hashes do not match the release manifest')
+    }
+
+    const sourceTreeHash = computeSourceTreeHash(root, head)
+    if (manifest.sourceTreeHash !== sourceTreeHash) {
+      addProblem('artifact source-tree hash does not match the current HEAD tree')
+    }
+
+    const productionConfigHash = computeFileHash(path.join(root, RELEASE_CONFIG_PATH))
+    if (manifest.productionConfig?.sha256 !== productionConfigHash.sha256
+      || manifest.productionConfig?.size !== productionConfigHash.size) {
+      addProblem('production configuration hash does not match the release manifest')
+    }
+    const mediaConfigHash = computeFileHash(path.join(root, MEDIA_RELEASE_CONFIG_PATH))
+    if (manifest.mediaConfig?.sha256 !== mediaConfigHash.sha256
+      || manifest.mediaConfig?.size !== mediaConfigHash.size) {
+      addProblem('media configuration hash does not match the release manifest')
+    }
+
+    for (const problem of validateProductionConfig(root)) {
+      addProblem(`release configuration: ${problem}`)
+    }
+  } catch (error) {
+    addProblem(`artifact integrity could not be verified (${error?.message ?? error})`)
+  }
+
+  return {
+    path: relativePath,
+    present: true,
+    sourceCommit: typeof manifest?.sourceCommit === 'string' ? manifest.sourceCommit : null,
+    buildId: typeof manifest?.buildId === 'string' ? manifest.buildId : null,
+    artifactDirectory: typeof manifest?.artifactDirectory === 'string' ? manifest.artifactDirectory : null,
+    matchesHead: manifest?.sourceCommit === head,
+    artifactHash: typeof manifest?.artifactHash === 'string' ? manifest.artifactHash : null,
+    integrityVerified: integrityProblems.length === 0,
+    integrityProblems,
+    problem: integrityProblems.length ? 'integrity_verification_failed' : null,
   }
 }
 
@@ -153,10 +227,21 @@ export function assessReleaseReadiness({
 
   const artifactPresent = artifact?.present === true
   const artifactMatchesHead = artifactPresent && artifact?.sourceCommit === head
+  const artifactIntegrityProblems = Array.isArray(artifact?.integrityProblems) ? artifact.integrityProblems : null
+  const artifactIntegrityVerified = artifactPresent
+    && artifact?.integrityVerified === true
+    && artifactIntegrityProblems !== null
+    && artifactIntegrityProblems.length === 0
   if (!artifactPresent) {
     addReason(`candidate release artifact ${artifact?.path ?? '.output/release-manifest.json'} is missing for HEAD ${short(head)}`)
   } else if (!artifactMatchesHead) {
     addReason(`candidate release artifact was built from ${short(artifact.sourceCommit) ?? 'an unknown commit'}, not worktree HEAD ${short(head)}`)
+  }
+  for (const problem of artifactIntegrityProblems ?? []) {
+    addReason(`candidate release artifact integrity: ${problem}`)
+  }
+  if (artifactPresent && !artifactIntegrityVerified && !(artifactIntegrityProblems?.length)) {
+    addReason('candidate release artifact integrity has not been verified')
   }
 
   const conditions = {
@@ -172,6 +257,7 @@ export function assessReleaseReadiness({
     signoffMatchesHead,
     candidateArtifactPresent: artifactPresent,
     candidateArtifactMatchesHead: artifactMatchesHead,
+    candidateArtifactIntegrityVerified: artifactIntegrityVerified,
   }
   const ready = Object.values(conditions).every(Boolean)
   const signoffApprovesHead = releaseGateProblems.length === 0 && signoffMatchesHead
@@ -208,12 +294,68 @@ export function assessReleaseReadiness({
   }
 }
 
+async function resolveManifestOutput(root, outputArg) {
+  const outputParts = typeof outputArg === 'string' ? outputArg.split('/') : []
+  if (typeof outputArg !== 'string' || path.isAbsolute(outputArg) || outputArg.includes('\\')
+    || outputParts.length !== 2 || outputParts[0] !== '.cache'
+    || !outputParts[1] || outputParts[1] === '.' || outputParts[1] === '..') {
+    throw new Error('Manifest output must be a direct child of .cache.')
+  }
+  const rootPath = path.resolve(root)
+  const cacheDirectory = path.join(rootPath, '.cache')
+  try {
+    const cacheStat = await lstat(cacheDirectory)
+    if (cacheStat.isSymbolicLink() || !cacheStat.isDirectory()) {
+      throw new Error('Manifest output directory .cache must be a real directory, not a symlink.')
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+  const outputPath = path.join(cacheDirectory, outputParts[1])
+  try {
+    await lstat(outputPath)
+    throw new Error(`Manifest output already exists; refusing to overwrite ${outputArg}.`)
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+  return { rootPath, cacheDirectory, outputPath }
+}
+
+/**
+ * Writes the manifest through a revalidated `.cache` directory and an
+ * exclusive final file. Node does not expose a portable openat/dirfd path API,
+ * so a same-user process can still race the final realpath/open pair; run this
+ * in a trusted worktree without concurrent local writers.
+ */
+export async function writeManifest(root, outputArg, manifest) {
+  const { rootPath, cacheDirectory, outputPath } = await resolveManifestOutput(root, outputArg)
+  try {
+    await mkdir(cacheDirectory)
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error
+  }
+  const cacheStat = await lstat(cacheDirectory)
+  if (cacheStat.isSymbolicLink() || !cacheStat.isDirectory()) {
+    throw new Error('Manifest output directory .cache must be a real directory, not a symlink.')
+  }
+  const expectedCache = path.join(await realpath(rootPath), '.cache')
+  const actualCache = await realpath(cacheDirectory)
+  if (actualCache !== expectedCache) {
+    throw new Error('Manifest output directory .cache must resolve inside the worktree.')
+  }
+  const handle = await open(outputPath, 'wx', 0o600)
+  try {
+    await handle.writeFile(JSON.stringify(manifest, null, 2) + '\n')
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+  return outputPath
+}
+
 export async function buildManifest(root, options = {}) {
   const outputArg = options.outputArg ?? '.cache/b1-release-candidate-manifest.json'
-  const outputPath = path.resolve(root, outputArg)
-  if (outputPath !== root && !outputPath.startsWith(root + path.sep)) {
-    throw new Error('Manifest output must remain inside this worktree.')
-  }
+  await resolveManifestOutput(root, outputArg)
 
   const head = git(root, ['rev-parse', 'HEAD']).trim()
   const branch = git(root, ['branch', '--show-current']).trim() || null
@@ -402,10 +544,8 @@ async function main() {
   const here = path.dirname(fileURLToPath(import.meta.url))
   const root = path.resolve(here, '..')
   const outputArg = process.argv[2] ?? '.cache/b1-release-candidate-manifest.json'
-  const outputPath = path.resolve(root, outputArg)
   const manifest = await buildManifest(root, { outputArg })
-  await mkdir(path.dirname(outputPath), { recursive: true })
-  await writeFile(outputPath, JSON.stringify(manifest, null, 2) + '\n', { flag: 'w', mode: 0o600 })
+  const outputPath = await writeManifest(root, outputArg, manifest)
   console.log(path.relative(root, outputPath))
 }
 

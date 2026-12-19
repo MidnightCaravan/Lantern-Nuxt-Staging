@@ -1,17 +1,22 @@
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   PHASE_A_SIGNOFF_COMMIT,
   assessReleaseReadiness,
   buildManifest,
+  writeManifest,
 } from '../scripts/b1-release-candidate-manifest.mjs'
 import {
+  APPROVED_A1_MEDIA_CONFIG,
+  APPROVED_A1_RELEASE_CONFIG,
   createReadyState,
   createSingleOwnerSignoff,
   createTempGitRepo,
   git,
   writeJson,
   type TempGitRepo,
+  createReleaseManifest,
 } from './helpers/release-fixtures'
 
 const fixtureCleanups: Array<() => void> = []
@@ -49,7 +54,13 @@ const baseAssessmentInput = {
     blockers: Object.fromEntries(['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'].map((id) => [id, { title: id, closed: true, evidence: 'fixture release evidence' }])),
   },
   signoff: createSingleOwnerSignoff('1111111111111111111111111111111111111111'),
-  artifact: { path: '.output/release-manifest.json', present: true, sourceCommit: '1111111111111111111111111111111111111111' },
+  artifact: {
+    path: '.output/release-manifest.json',
+    present: true,
+    sourceCommit: '1111111111111111111111111111111111111111',
+    integrityVerified: true,
+    integrityProblems: [],
+  },
   committedChanges: [],
 }
 
@@ -93,6 +104,64 @@ describe('B1 release candidate manifest assessment', () => {
     expect(JSON.stringify(manifest)).not.toContain('6c63746')
   })
 
+  it('restricts manifest output to .cache and refuses to overwrite an existing file', async () => {
+    const repo = createManifestRepo()
+    await expect(buildManifest(repo.root, { outputArg: '../docs/release-gates.json' }))
+      .rejects.toThrow(/direct child of \.cache/)
+
+    mkdirSync(path.join(repo.root, '.cache'), { recursive: true })
+    const existing = path.join(repo.root, '.cache', 'existing.json')
+    writeFileSync(existing, 'preserve this file\n')
+    await expect(buildManifest(repo.root, { outputArg: '.cache/existing.json' }))
+      .rejects.toThrow(/already exists/)
+    expect(readFileSync(existing, 'utf8')).toBe('preserve this file\n')
+  })
+
+  it('rejects a symlinked .cache output directory', async () => {
+    const repo = createManifestRepo()
+    symlinkSync('docs', path.join(repo.root, '.cache'))
+    await expect(buildManifest(repo.root, { outputArg: '.cache/manifest.json' }))
+      .rejects.toThrow(/real directory, not a symlink/)
+  })
+
+  it('writes a manifest exclusively and refuses to overwrite it', async () => {
+    const repo = createManifestRepo()
+    const outputArg = '.cache/manifest.json'
+    const manifest = { schema: 'test-manifest' }
+    const outputPath = await writeManifest(repo.root, outputArg, manifest)
+
+    expect(JSON.parse(readFileSync(outputPath, 'utf8'))).toEqual(manifest)
+    await expect(writeManifest(repo.root, outputArg, { schema: 'replacement' }))
+      .rejects.toThrow(/already exists/)
+    expect(JSON.parse(readFileSync(outputPath, 'utf8'))).toEqual(manifest)
+  })
+
+  it('refuses a symlinked final manifest path', async () => {
+    const repo = createManifestRepo()
+    mkdirSync(path.join(repo.root, '.cache'))
+    const target = path.join(repo.root, 'outside-target.json')
+    writeFileSync(target, 'preserve target\n')
+    symlinkSync(target, path.join(repo.root, '.cache', 'manifest.json'))
+
+    await expect(writeManifest(repo.root, '.cache/manifest.json', { schema: 'test' }))
+      .rejects.toThrow(/already exists/)
+    expect(readFileSync(target, 'utf8')).toBe('preserve target\n')
+  })
+
+  it('revalidates the output directory at write time and rejects a parent replaced after buildManifest', async () => {
+    const repo = createManifestRepo()
+    const outputArg = '.cache/b1-release-candidate-manifest.json'
+    const manifest = await buildManifest(repo.root, { outputArg })
+    const cacheDirectory = path.join(repo.root, '.cache')
+    mkdirSync(cacheDirectory, { recursive: true })
+    rmSync(cacheDirectory, { recursive: true, force: true })
+    symlinkSync('docs', cacheDirectory)
+
+    await expect(writeManifest(repo.root, outputArg, manifest))
+      .rejects.toThrow(/real directory, not a symlink/)
+    expect(existsSync(path.join(repo.root, 'docs', 'b1-release-candidate-manifest.json'))).toBe(false)
+  })
+
   it('reports dynamic dirty worktree and failing gate reasons rather than stale fixed text', async () => {
     const repo = createManifestRepo()
     commitReleaseControls(repo, { sourceCommit: repo.sourceCommit, gatePass: false })
@@ -122,6 +191,119 @@ describe('B1 release candidate manifest assessment', () => {
     })
     expect(staleArtifact.status).toBe('blocked')
     expect(staleArtifact.reasons.join('\n')).toMatch(/candidate release artifact was built from/)
+
+    const unverifiedArtifact = assessReleaseReadiness({
+      ...baseAssessmentInput,
+      artifact: {
+        ...baseAssessmentInput.artifact,
+        integrityVerified: false,
+        integrityProblems: ['artifact hash does not match'],
+      },
+    })
+    expect(unverifiedArtifact.status).toBe('blocked')
+    expect(unverifiedArtifact.exactDeployableIdentity).toBeNull()
+    expect(unverifiedArtifact.conditions.candidateArtifactIntegrityVerified).toBe(false)
+    expect(unverifiedArtifact.reasons.join('\n')).toMatch(/artifact hash does not match/)
+  })
+
+  it('verifies candidate artifact hashes before reporting artifact integrity as valid', async () => {
+    const repo = createManifestRepo()
+    commitReleaseControls(repo, { sourceCommit: PHASE_A_SIGNOFF_COMMIT })
+    mkdirSync(path.join(repo.root, '.output', 'public'), { recursive: true })
+    mkdirSync(path.join(repo.root, '.output', 'server'), { recursive: true })
+    writeFileSync(path.join(repo.root, '.output', 'public', 'index.txt'), 'approved artifact\n')
+    writeFileSync(path.join(repo.root, '.output', 'server', 'index.mjs'), 'export default {}\n')
+
+    const head = git(repo.root, ['rev-parse', 'HEAD'])
+    const artifactManifest = createReleaseManifest(repo.root, head)
+    writeFileSync(
+      path.join(repo.root, '.output', 'release-manifest.json'),
+      `${JSON.stringify(artifactManifest, null, 2)}\n`,
+    )
+
+    const verified = await buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+    expect(verified.candidateArtifact.integrityVerified).toBe(true)
+    expect(verified.candidateArtifact.integrityProblems).toEqual([])
+    expect(verified.releaseReadinessAssessment.conditions.candidateArtifactIntegrityVerified).toBe(true)
+
+    writeFileSync(path.join(repo.root, '.output', 'public', 'index.txt'), 'tampered artifact\n')
+    const tampered = await buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+    expect(tampered.candidateArtifact.integrityVerified).toBe(false)
+    expect(tampered.candidateArtifact.integrityProblems.join('\n')).toMatch(/artifact hash does not match/)
+    expect(tampered.releaseReadinessAssessment.status).toBe('blocked')
+    expect(tampered.releaseReadinessAssessment.exactDeployableIdentity).toBeNull()
+  })
+
+  it('blocks when the release config violates approved rules even if its manifest hash matches', async () => {
+    const repo = createManifestRepo()
+    commitReleaseControls(repo, { sourceCommit: PHASE_A_SIGNOFF_COMMIT })
+    mkdirSync(path.join(repo.root, '.output', 'public'), { recursive: true })
+    mkdirSync(path.join(repo.root, '.output', 'server'), { recursive: true })
+    writeFileSync(path.join(repo.root, '.output', 'public', 'index.txt'), 'approved artifact\n')
+    writeFileSync(path.join(repo.root, '.output', 'server', 'index.mjs'), 'export default {}\n')
+
+    const head = git(repo.root, ['rev-parse', 'HEAD'])
+    writeJson(path.join(repo.root, 'wrangler.release.jsonc'), {
+      ...APPROVED_A1_RELEASE_CONFIG,
+      vars: {
+        ...APPROVED_A1_RELEASE_CONFIG.vars,
+        LANTERN_ENABLE_PRODUCTION_WRITES: 'true',
+      },
+    })
+    const artifactManifest = createReleaseManifest(repo.root, head)
+    writeFileSync(
+      path.join(repo.root, '.output', 'release-manifest.json'),
+      `${JSON.stringify(artifactManifest, null, 2)}\n`,
+    )
+
+    const manifest = await buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+    expect(manifest.candidateArtifact.integrityVerified).toBe(false)
+    expect(manifest.candidateArtifact.integrityProblems.join('\n'))
+      .toMatch(/release configuration: production config: LANTERN_ENABLE_PRODUCTION_WRITES must remain absent/)
+    expect(manifest.releaseReadinessAssessment.status).toBe('blocked')
+    expect(manifest.releaseReadinessAssessment.exactDeployableIdentity).toBeNull()
+  })
+
+  it('blocks when the media config violates approved rules even if its manifest hash matches', async () => {
+    const repo = createManifestRepo()
+    commitReleaseControls(repo, { sourceCommit: PHASE_A_SIGNOFF_COMMIT })
+    mkdirSync(path.join(repo.root, '.output', 'public'), { recursive: true })
+    mkdirSync(path.join(repo.root, '.output', 'server'), { recursive: true })
+    writeFileSync(path.join(repo.root, '.output', 'public', 'index.txt'), 'approved artifact\n')
+    writeFileSync(path.join(repo.root, '.output', 'server', 'index.mjs'), 'export default {}\n')
+
+    const head = git(repo.root, ['rev-parse', 'HEAD'])
+    writeJson(path.join(repo.root, 'wrangler.media-release.jsonc'), {
+      ...APPROVED_A1_MEDIA_CONFIG,
+      workers_dev: true,
+    })
+    const artifactManifest = createReleaseManifest(repo.root, head)
+    writeFileSync(
+      path.join(repo.root, '.output', 'release-manifest.json'),
+      `${JSON.stringify(artifactManifest, null, 2)}\n`,
+    )
+
+    const manifest = await buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+    expect(manifest.candidateArtifact.integrityVerified).toBe(false)
+    expect(manifest.candidateArtifact.integrityProblems.join('\n'))
+      .toMatch(/release configuration: media config: workers_dev must remain false/)
+    expect(manifest.releaseReadinessAssessment.status).toBe('blocked')
+    expect(manifest.releaseReadinessAssessment.exactDeployableIdentity).toBeNull()
+  })
+
+  it('fails readiness closed when integrityProblems is missing, malformed, or non-empty despite integrityVerified', () => {
+    for (const integrityProblems of [undefined, 'malformed', ['artifact hash does not match']]) {
+      const assessment = assessReleaseReadiness({
+        ...baseAssessmentInput,
+        artifact: {
+          ...baseAssessmentInput.artifact,
+          integrityProblems,
+        },
+      })
+      expect(assessment.status, String(integrityProblems)).toBe('blocked')
+      expect(assessment.exactDeployableIdentity, String(integrityProblems)).toBeNull()
+      expect(assessment.conditions.candidateArtifactIntegrityVerified, String(integrityProblems)).toBe(false)
+    }
   })
 
   it('blocks on every invalid or incomplete sign-off and includes every validation failure in reasons', () => {

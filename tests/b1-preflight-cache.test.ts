@@ -147,6 +147,168 @@ describe('B1 preflight Workers Cache evaluation', () => {
     }))
   })
 
+  it('keeps malformed version-level cache metadata UNVERIFIED instead of falling back to worker settings', () => {
+    const result = summarizeCache({ enabled: false }, [
+      version('v1', { cache_options: { enabled: 'false' }, exports: { fetch: {} } }),
+    ])
+
+    expect(result.status).toBe('UNVERIFIED')
+    expect(result.disabled_verified).toBe(false)
+    expect(result.effective_entrypoints).toEqual([
+      expect.objectContaining({
+        effective_enabled: null,
+        source: 'version_global_invalid',
+        status: 'UNVERIFIED',
+      }),
+    ])
+  })
+
+  it('keeps malformed entrypoint overrides UNVERIFIED instead of inheriting a global false', () => {
+    const result = summarizeCache({ enabled: false }, [
+      version('v1', {
+        cache_options: { enabled: false },
+        exports: { fetch: { cache: { enabled: 'false' } } },
+      }),
+    ])
+
+    expect(result.status).toBe('UNVERIFIED')
+    expect(result.disabled_verified).toBe(false)
+    expect(result.effective_entrypoints).toEqual([
+      expect.objectContaining({
+        override_enabled: null,
+        effective_enabled: null,
+        source: 'entrypoint_override_invalid',
+        status: 'UNVERIFIED',
+      }),
+    ])
+  })
+
+  it('keeps malformed worker settings UNVERIFIED when the version has no cache setting', () => {
+    const result = summarizeCache({ enabled: 'false' }, [
+      version('v1', { exports: { fetch: {} } }),
+    ])
+
+    expect(result.status).toBe('UNVERIFIED')
+    expect(result.disabled_verified).toBe(false)
+    expect(result.effective_entrypoints[0]).toEqual(expect.objectContaining({
+      effective_enabled: null,
+      source: 'worker_settings_invalid',
+      status: 'UNVERIFIED',
+    }))
+  })
+
+  it('keeps non-dictionary export values UNVERIFIED instead of inheriting a global false', () => {
+    const dictValue = summarizeCache({ enabled: false }, [
+      version('v1', {
+        cache_options: { enabled: false },
+        exports: { fetch: 'not-an-object' },
+      }),
+    ])
+    expect(dictValue.status).toBe('UNVERIFIED')
+    expect(dictValue.disabled_verified).toBe(false)
+    expect(dictValue.effective_entrypoints).toEqual([
+      expect.objectContaining({
+        entrypoint: 'fetch',
+        effective_enabled: null,
+        source: 'entrypoint_override_invalid',
+        status: 'UNVERIFIED',
+      }),
+    ])
+
+    const listValue = summarizeCache({ enabled: false }, [
+      version('v1', {
+        cache_options: { enabled: false },
+        exports: ['not-an-object'],
+      }),
+    ])
+    expect(listValue.status).toBe('UNVERIFIED')
+    expect(listValue.disabled_verified).toBe(false)
+    expect(listValue.effective_entrypoints).toEqual([
+      expect.objectContaining({
+        entrypoint: null,
+        effective_enabled: null,
+        source: 'entrypoint_override_invalid',
+        status: 'UNVERIFIED',
+      }),
+    ])
+  })
+
+  it('keeps a scalar exports container UNVERIFIED instead of falling back to the global setting', () => {
+    const result = summarizeCache({ enabled: false }, [
+      version('v1', {
+        cache_options: { enabled: false },
+        exports: 'not-an-object',
+      }),
+    ])
+
+    expect(result.status).toBe('UNVERIFIED')
+    expect(result.disabled_verified).toBe(false)
+    expect(result.effective_entrypoints).toEqual([
+      expect.objectContaining({
+        entrypoint: null,
+        effective_enabled: null,
+        source: 'entrypoint_override_invalid',
+        status: 'UNVERIFIED',
+      }),
+    ])
+  })
+
+  it('treats conflicting cache and cache_options fields as UNVERIFIED but accepts equivalent aliases', () => {
+    const conflicting = summarizeCache({ enabled: false }, [
+      version('v1', {
+        cache_options: { enabled: false },
+        exports: {
+          fetch: {
+            cache: { enabled: false },
+            cache_options: { enabled: true },
+          },
+        },
+      }),
+    ])
+    expect(conflicting.status).toBe('UNVERIFIED')
+    expect(conflicting.disabled_verified).toBe(false)
+    expect(conflicting.effective_entrypoints).toEqual([
+      expect.objectContaining({
+        entrypoint: 'fetch',
+        effective_enabled: null,
+        source: 'entrypoint_override_invalid',
+        status: 'UNVERIFIED',
+      }),
+    ])
+
+    const crossVersionConflict = summarizeCache({ enabled: false }, [
+      version('v1', {
+        cache_options: { enabled: false },
+        exports: {
+          fetch: {
+            cache: { enabled: false, cross_version_cache: false },
+            cache_options: { enabled: false, cross_version_cache: true },
+          },
+        },
+      }),
+    ])
+    expect(crossVersionConflict.status).toBe('UNVERIFIED')
+
+    const equivalent = summarizeCache({ enabled: false }, [
+      version('v1', {
+        cache_options: { enabled: false },
+        exports: {
+          fetch: {
+            cache: { enabled: false },
+            cache_options: { enabled: false },
+          },
+        },
+      }),
+    ])
+    expect(equivalent.status).toBe('disabled')
+    expect(equivalent.disabled_verified).toBe(true)
+    expect(equivalent.effective_entrypoints[0]).toEqual(expect.objectContaining({
+      effective_enabled: false,
+      source: 'entrypoint_override',
+      status: 'disabled',
+    }))
+  })
+
   it('does not infer disabled or enabled when cache metadata is absent', () => {
     const missingGlobal = summarizeCache(null, [
       version('v1', { exports: { fetch: {} } }),

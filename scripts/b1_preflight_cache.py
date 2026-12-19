@@ -21,56 +21,101 @@ Rules:
 """
 
 DOCUMENTED_CACHE_KEYS = ("enabled", "cross_version_cache")
+_MALFORMED = object()
 
 
 def safe_cache_options(value):
-    """Return only documented, boolean-valued cache fields (or None)."""
-    if not isinstance(value, dict):
+    """Return validated cache options; malformed present metadata stays explicit."""
+    if value is None:
         return None
+    if not isinstance(value, dict):
+        return {"_invalid": True}
+    if "enabled" not in value or not isinstance(value.get("enabled"), bool):
+        return {"_invalid": True}
+    if "cross_version_cache" in value and not isinstance(value.get("cross_version_cache"), bool):
+        return {"_invalid": True}
     options = {
         key: value[key] for key in DOCUMENTED_CACHE_KEYS
-        if isinstance(value.get(key), bool)
+        if key in value
     }
-    return options or None
+    return options
 
 
 def _iter_entrypoints(value):
+    if value is None:
+        return []
     if isinstance(value, dict):
-        return list(value.items())
+        return [
+            (name, item if item is not None else _MALFORMED)
+            for name, item in value.items()
+        ]
     if isinstance(value, list):
         return [
-            (item.get("name"), item)
+            (item.get("name") if isinstance(item, dict) else None,
+             item if isinstance(item, dict) else _MALFORMED)
             for item in value
-            if isinstance(item, dict)
         ]
-    return []
+    # A scalar export container is malformed, not an empty entrypoint list.
+    return [(None, _MALFORMED)]
 
 
 def _entrypoint_override(item):
-    cache = None
-    if isinstance(item, dict):
-        cache = item.get("cache", item.get("cache_options"))
-    if not isinstance(cache, dict):
-        return None
-    enabled = cache.get("enabled")
-    return enabled if isinstance(enabled, bool) else None
+    if item is None:
+        return None, False
+    if not isinstance(item, dict):
+        return None, True
+
+    has_cache = "cache" in item
+    has_cache_options = "cache_options" in item
+    if has_cache and has_cache_options:
+        # Cloudflare documents `cache` on an entrypoint export and
+        # `cache_options` only at the Worker level. Some responses have exposed
+        # both names; accept equivalent aliases but never guess when they
+        # disagree.
+        cache = safe_cache_options(item["cache"])
+        cache_options = safe_cache_options(item["cache_options"])
+        if cache is None or cache_options is None:
+            return None, True
+        if cache.get("_invalid") is True or cache_options.get("_invalid") is True:
+            return None, True
+        if cache["enabled"] != cache_options["enabled"]:
+            return None, True
+        if ("cross_version_cache" in cache and "cross_version_cache" in cache_options
+                and cache["cross_version_cache"] != cache_options["cross_version_cache"]):
+            return None, True
+        return cache["enabled"], False
+
+    cache_key = "cache" if has_cache else ("cache_options" if has_cache_options else None)
+    if cache_key is None:
+        return None, False
+    cache = safe_cache_options(item[cache_key])
+    if cache is None or cache.get("_invalid") is True:
+        return None, True
+    return cache["enabled"], False
 
 
 def _global_cache_state(version_cache, settings_cache):
     for cache, source in ((version_cache, "version_global"), (settings_cache, "worker_settings")):
+        if cache is None:
+            continue
+        if isinstance(cache, dict) and cache.get("_invalid") is True:
+            return None, f"{source}_invalid"
         if isinstance(cache, dict) and isinstance(cache.get("enabled"), bool):
             return cache["enabled"], source
+        return None, f"{source}_invalid"
     return None, "unverified"
 
 
 def entrypoint_cache_record(name, item, global_enabled, global_source):
-    override = _entrypoint_override(item)
-    if override is not None:
+    override, override_invalid = _entrypoint_override(item)
+    if override_invalid:
+        effective, source = None, "entrypoint_override_invalid"
+    elif override is not None:
         effective, source = override, "entrypoint_override"
     elif global_enabled is not None:
         effective, source = global_enabled, global_source
     else:
-        effective, source = None, "unverified"
+        effective, source = None, global_source
     if effective is False:
         status = "disabled"
     elif effective is True:
