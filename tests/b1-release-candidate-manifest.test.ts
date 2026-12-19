@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   PHASE_A_SIGNOFF_COMMIT,
   assessReleaseReadiness,
+  isRuntimeAffectingPath,
   buildManifest,
   writeManifest,
 } from '../scripts/b1-release-candidate-manifest.mjs'
@@ -65,6 +66,23 @@ const baseAssessmentInput = {
 }
 
 describe('B1 release candidate manifest assessment', () => {
+
+  it('classifies application routes and server handlers as runtime changes', () => {
+    const runtimeFiles = [
+      'server/routes/media/[...key].get.ts',
+      'server/api/dashboard/works/[id]/delete.post.ts',
+      'server/api/staging-media.get.ts',
+      'server/utils/lantern-auth.ts',
+      'app/middleware/auth.ts',
+      'app/pages/login.vue',
+      'lantern-media-release/src/media_worker.py',
+      'wrangler.release.jsonc',
+      'package.json',
+    ]
+    for (const file of runtimeFiles) expect(isRuntimeAffectingPath(file), file).toBe(true)
+    expect(isRuntimeAffectingPath('docs/MEDIA_PRIVACY_AND_CACHE_INVALIDATION.md')).toBe(false)
+    expect(isRuntimeAffectingPath('tests/media-serving.test.ts')).toBe(false)
+  })
   it('does not report a clean reconciled branch as dirty or as having open B1/G1, but still requires new candidate approval', async () => {
     const repo = createManifestRepo()
     commitReleaseControls(repo, { sourceCommit: PHASE_A_SIGNOFF_COMMIT })

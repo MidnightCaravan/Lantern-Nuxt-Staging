@@ -323,6 +323,35 @@ describe('B1 preflight Workers Cache evaluation', () => {
 })
 
 describe('B1 preflight binding verification', () => {
+
+  function checkProductionWriteFlag(bindings: unknown) {
+    return runPython<{ status: string; binding_types: string[] }>(
+      'module.production_write_flag_status(payload, "LANTERN_ENABLE_PRODUCTION_WRITES")',
+      bindings,
+    )
+  }
+
+  it('detects the production write flag by name without reading its value', () => {
+    expect(checkProductionWriteFlag([]).status).toBe('absent_from_worker_settings_metadata')
+    expect(checkProductionWriteFlag([
+      { name: 'LANTERN_ENABLE_PRODUCTION_WRITES', type: 'plain_text' },
+    ])).toEqual({
+      status: 'present_in_worker_settings_metadata',
+      binding_types: ['plain_text'],
+    })
+    expect(checkProductionWriteFlag([
+      { name: 'LANTERN_ENABLE_PRODUCTION_WRITES', type: 'secret_text' },
+    ])).toEqual({
+      status: 'present_in_worker_settings_metadata',
+      binding_types: ['secret_text'],
+    })
+  })
+
+  it('keeps incomplete or malformed Worker settings metadata UNVERIFIED', () => {
+    expect(checkProductionWriteFlag(null).status).toBe('UNVERIFIED')
+    expect(checkProductionWriteFlag([{}]).status).toBe('UNVERIFIED')
+    expect(checkProductionWriteFlag([null]).status).toBe('UNVERIFIED')
+  })
   const EXPECTED_D1_ID = 'bf50e1be-81d7-4cd1-b082-8aa03a784860'
 
   function checkD1(bindings: unknown) {
@@ -387,6 +416,8 @@ describe('B1 preflight script structure', () => {
     expect(script).toContain('summarize_worker_cache(')
     expect(script).toContain('binding_status(')
     expect(script).toContain('summarize_binding_statuses(')
+    expect(script).toContain('production_write_flag_status(')
+    expect(script).toContain('"configured_value_requested": False')
     expect(script).not.toContain('verified_from_worker_settings')
     expect(script).not.toContain('/d1/database/')
     expect(script).not.toContain('/r2/buckets/lantern-media/objects')

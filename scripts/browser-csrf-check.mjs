@@ -20,12 +20,35 @@
  * Lantern server. The script performs two login attempts with a deliberately
  * wrong password; Flask's login rate limit (10 attempts per 15 minutes per
  * client IP) applies, so a repeat run inside that window reports SKIP instead
- * of failing. Nothing is modified in the repository or the database.
+ * of failing. The script forces the Staging account environment and increments
+ * its auth_rate_limits counter; it does not write account or content rows.
+ * For safety, only loopback HTTP(S) URLs are accepted.
  */
 import { spawn } from 'node:child_process'
 import process from 'node:process'
 
-const base = (process.argv[2] ?? 'http://127.0.0.1:8791').replace(/\/$/, '')
+const requestedBase = process.argv[2] ?? 'http://127.0.0.1:8791'
+let parsedBase
+try {
+  parsedBase = new URL(requestedBase)
+} catch {
+  console.error('Invalid base URL. Use a local Lantern URL such as http://127.0.0.1:8791.')
+  process.exit(2)
+}
+const loopbackHosts = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+if (
+  !loopbackHosts.has(parsedBase.hostname)
+  || !['http:', 'https:'].includes(parsedBase.protocol)
+  || parsedBase.username
+  || parsedBase.password
+  || parsedBase.pathname !== '/'
+  || parsedBase.search
+  || parsedBase.hash
+) {
+  console.error('Refusing non-loopback or non-origin base URL. This diagnostic is local-only.')
+  process.exit(2)
+}
+const base = parsedBase.origin
 const port = process.argv[3] ?? '4455'
 const driver = `http://127.0.0.1:${port}`
 
@@ -104,6 +127,7 @@ try {
     };
     setValue(document.querySelector('#email'), 'browser-csrf-check@example.invalid');
     setValue(document.querySelector('#password'), 'deliberately-wrong-password');
+    setValue(document.querySelector('#database'), 'staging');
     document.querySelector('button[type=submit]').click();
     return true;
   `

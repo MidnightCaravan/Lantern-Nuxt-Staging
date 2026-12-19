@@ -16,6 +16,10 @@ import {
 
 const SESSION_COOKIE = 'lantern_nuxt_session'
 const CSRF_COOKIE = 'lantern_nuxt_csrf'
+// Flask's SecureCookieSessionInterface validates every signed cookie against
+// PERMANENT_SESSION_LIFETIME, even when the browser cookie is session-only.
+// Flask's default is 31 days (2,678,400 seconds).
+export const FLASK_SESSION_MAX_AGE_SECONDS = 31 * 24 * 60 * 60
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
@@ -168,12 +172,11 @@ async function getHmacKey(secret: string): Promise<CryptoKey> {
 
 export async function createLanternSession(event: any, userId: number, database: LanternAuthDatabase = 'production'): Promise<void> {
   const secret = getSessionSecret(event)
-  const now = Math.floor(Date.now() / 1000)
-  // Flask's default session cookie is a browser-session cookie: no
-  // Max-Age/Expires and no timestamp in the signed payload (app.py:52-75,
-  // lantern_auth.py:512-514). Reproduce that instead of imposing a hard 12h
-  // lifetime that Flask does not have.
-  const payload = toBase64Url(encoder.encode(JSON.stringify({ v: 1, uid: userId, db: database, iat: now })))
+  const nowSeconds = Math.floor(Date.now() / 1000)
+  // Flask's session cookie is browser-session scoped, but its serializer still
+  // rejects signatures older than PERMANENT_SESSION_LIFETIME (31 days by
+  // default). Preserve the browser-session cookie and enforce that age here.
+  const payload = toBase64Url(encoder.encode(JSON.stringify({ v: 1, uid: userId, db: database, iat: nowSeconds })))
   const key = await getHmacKey(secret)
   const signature = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(payload)))
   setCookie(event, SESSION_COOKIE, `${payload}.${toBase64Url(signature)}`, {
@@ -200,18 +203,26 @@ export async function getLanternSessionIdentity(event: any): Promise<LanternSess
     if (!await crypto.subtle.verify('HMAC', key, signature, encoder.encode(payloadPart))) throw new Error('Invalid signature')
     const payload = JSON.parse(decoder.decode(fromBase64Url(payloadPart)))
     const userId = Number(payload?.uid)
-    // New cookies deliberately have no exp, matching Flask's session cookie.
-    // Cookies issued before this change still carry exp and are honoured until
-    // that timestamp, so existing staging sessions are not invalidated.
+    // Older Nuxt cookies carry exp and remain valid only until that timestamp.
+    // New browser-session cookies have no exp, so enforce Flask's signed-cookie
+    // max_age against their signed iat claim. Reject missing, malformed, future,
+    // and over-age timestamps rather than treating them as non-expiring.
+    const nowSeconds = Math.floor(Date.now() / 1000)
     const hasExpiry = payload?.exp !== undefined
     const expires = Number(payload?.exp)
-    const expired = hasExpiry && (!Number.isSafeInteger(expires) || expires <= Math.floor(Date.now() / 1000))
+    const expired = hasExpiry && (!Number.isSafeInteger(expires) || expires <= nowSeconds)
+    const invalidIssuedAt = !hasExpiry && (
+      !Number.isSafeInteger(payload?.iat)
+      || payload.iat < 0
+      || payload.iat > nowSeconds
+      || nowSeconds - payload.iat > FLASK_SESSION_MAX_AGE_SECONDS
+    )
     // Older v1 cookies did not include db; those remain production sessions.
     if (payload?.db !== undefined && payload.db !== 'staging' && payload.db !== 'production') {
       throw new Error('Invalid session database')
     }
     const database: LanternAuthDatabase = payload?.db === 'staging' ? 'staging' : 'production'
-    if (payload?.v !== 1 || !Number.isSafeInteger(userId) || userId <= 0 || expired) {
+    if (payload?.v !== 1 || !Number.isSafeInteger(userId) || userId <= 0 || expired || invalidIssuedAt) {
       throw new Error('Invalid or expired session')
     }
     return { userId, database }

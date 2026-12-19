@@ -25,16 +25,16 @@ import {
 
 export const PHASE_A_SIGNOFF_COMMIT = 'f62b0abada1ee5b3ba1b0397ae9bfead1245e9de'
 
-const runtimePaths = [
-  'app/middleware/auth.ts',
-  'app/pages/login.vue',
-  'server/api/auth/forgot-password.post.ts',
-  'server/api/auth/csrf.get.ts',
-  'server/api/studio/works/[workId]/delete.post.ts',
-  'server/utils/lantern-auth.ts',
-  'server/utils/lantern-writes.ts',
-  'lantern-media-release/src/media_worker.py',
+const runtimePathPatterns = [
+  /^app\//,
+  /^server\//,
+  /^lantern-media-release\/src\//,
+  /^(?:nuxt\.config\.ts|package\.json|package-lock\.json|wrangler\.release\.jsonc|wrangler\.media-release\.jsonc)$/,
 ]
+
+export function isRuntimeAffectingPath(file) {
+  return typeof file === 'string' && runtimePathPatterns.some((pattern) => pattern.test(file))
+}
 const deploymentPaths = [
   'wrangler.release.jsonc',
   'wrangler.media-release.jsonc',
@@ -284,8 +284,8 @@ export function assessReleaseReadiness({
       : null,
     reasons,
     sourceChangesToReconcile: {
-      runtimeAffectingCommittedPaths: committedChanges.map((change) => change.path).filter((file) => runtimePaths.includes(file)),
-      runtimeAffectingLocalPaths: worktreeFiles.map((file) => file.path).filter((file) => runtimePaths.includes(file)),
+      runtimeAffectingCommittedPaths: committedChanges.map((change) => change.path).filter((file) => isRuntimeAffectingPath(file)),
+      runtimeAffectingLocalPaths: worktreeFiles.map((file) => file.path).filter((file) => isRuntimeAffectingPath(file)),
       deploymentCriticalCommittedPaths: committedChanges.map((change) => change.path).filter((file) => deploymentPaths.includes(file)),
       deploymentCriticalLocalPaths: worktreeFiles.map((file) => file.path).filter((file) => deploymentPaths.includes(file)),
       allOtherCommittedDiffPathsAreRecordedAbove: true,
@@ -425,7 +425,7 @@ export async function buildManifest(root, options = {}) {
   const mediaWrangler = parseJsonc(await readTextIfPresent(path.join(root, 'wrangler.media-release.jsonc')))
   const gateCheckSource = await readTextIfPresent(path.join(root, 'scripts/release-gate.mjs'))
   const artifact = await collectArtifactState(root, head)
-  const localRuntimeChanges = worktreeFiles.filter((file) => runtimePaths.includes(file.path)).map((file) => file.path)
+  const localRuntimeChanges = worktreeFiles.filter((file) => isRuntimeAffectingPath(file.path)).map((file) => file.path)
 
   const manifest = {
     schema: 'lantern-b1-release-candidate-manifest/v1',

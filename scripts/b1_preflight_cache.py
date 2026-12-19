@@ -290,3 +290,23 @@ def summarize_binding_statuses(statuses):
     if any(status == "absent" for status in statuses):
         return "absent"
     return "UNVERIFIED"
+
+
+def production_write_flag_status(bindings, expected_name):
+    # Inspect binding names and types only. Never read or return configured values.
+    if not isinstance(bindings, list):
+        return {"status": "UNVERIFIED", "binding_types": []}
+    if any(
+        not isinstance(binding, dict)
+        or not isinstance(binding.get("name"), str)
+        or not isinstance(binding.get("type"), str)
+        for binding in bindings
+    ):
+        return {"status": "UNVERIFIED", "binding_types": []}
+    matches = [binding for binding in bindings if binding["name"] == expected_name]
+    if matches:
+        return {
+            "status": "present_in_worker_settings_metadata",
+            "binding_types": sorted({binding["type"] for binding in matches}),
+        }
+    return {"status": "absent_from_worker_settings_metadata", "binding_types": []}

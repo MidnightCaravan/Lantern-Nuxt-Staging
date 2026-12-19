@@ -76,6 +76,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "scripts"))
 from b1_preflight_cache import (  # noqa: E402
     binding_status,
+    production_write_flag_status,
     safe_cache_options,
     safe_entrypoints,
     summarize_binding_statuses,
@@ -309,6 +310,15 @@ for worker_name in worker_names:
     settings_check, settings_result, _ = get(base + "/settings")
     settings_bindings = result_value(settings_result, "bindings", None)
     safe_settings_bindings = [safe_binding(b) for b in settings_bindings if isinstance(b, dict)] if isinstance(settings_bindings, list) else None
+    bindings_metadata_complete = (
+        settings_check["ok"]
+        and isinstance(settings_bindings, list)
+        and len(safe_settings_bindings or []) == len(settings_bindings)
+        and all(
+            isinstance(binding.get("name"), str) and isinstance(binding.get("type"), str)
+            for binding in (safe_settings_bindings or [])
+        )
+    )
     safe_cache_options_value = safe_cache_options(result_value(settings_result, "cache_options"))
     subdomain_check, subdomain_result, _ = get(base + "/subdomain")
     subdomain = {key: subdomain_result.get(key) for key in ("enabled", "previews_enabled") if isinstance(subdomain_result, dict) and isinstance(subdomain_result.get(key), bool)}
@@ -385,7 +395,12 @@ for worker_name in worker_names:
         "active_version_ids": active_version_ids,
         "active_versions": cache_summary["active_versions"],
         "active_entrypoints": cache_summary["effective_entrypoints"],
-        "settings": {**settings_check, "bindings": safe_settings_bindings, "cache_options": safe_cache_options_value},
+        "settings": {
+            **settings_check,
+            "bindings": safe_settings_bindings,
+            "bindings_metadata_complete": bindings_metadata_complete,
+            "cache_options": safe_cache_options_value,
+        },
         "workers_dev_and_preview_urls": {**subdomain_check, **subdomain},
     }
 
@@ -419,6 +434,23 @@ report["checks"]["production_r2_binding_metadata"]["status"] = summarize_binding
     item["status"] for item in report["checks"]["production_r2_binding_metadata"]["workers"].values()
 )
 
+# Production mutations are enabled only by an exact server-side binding. Check
+# only whether its name appears in ordinary Worker settings metadata; never
+# request, copy, log, or persist the configured value.
+lantern_check = report["checks"].get("worker_lantern", {})
+lantern_settings = lantern_check.get("settings", {})
+write_flag_bindings = (
+    lantern_settings.get("bindings")
+    if lantern_settings.get("ok") and lantern_settings.get("bindings_metadata_complete") is True
+    else None
+)
+report["checks"]["production_write_flag"] = {
+    "worker": "lantern",
+    "expected_binding_name": "LANTERN_ENABLE_PRODUCTION_WRITES",
+    **production_write_flag_status(write_flag_bindings, "LANTERN_ENABLE_PRODUCTION_WRITES"),
+    "configured_value_requested": False,
+}
+
 # Determine secret presence only from ordinary Worker settings binding
 # metadata, reduced through the explicit name/type allowlist. If metadata does
 # not expose the name safely, preserve UNVERIFIED. Secret endpoints are never
@@ -426,7 +458,9 @@ report["checks"]["production_r2_binding_metadata"]["status"] = summarize_binding
 lantern = report["checks"].get("worker_lantern", {})
 lantern_settings = lantern.get("settings", {})
 settings_bindings = lantern_settings.get("bindings")
-if lantern_settings.get("ok") and isinstance(settings_bindings, list):
+if (lantern_settings.get("ok")
+        and lantern_settings.get("bindings_metadata_complete") is True
+        and isinstance(settings_bindings, list)):
     secret_bindings = [b for b in settings_bindings if b.get("type") in ("secret_text", "secret_key")]
     secret_names = [b.get("name") for b in secret_bindings if isinstance(b.get("name"), str)]
     report["secret_presence"] = {
