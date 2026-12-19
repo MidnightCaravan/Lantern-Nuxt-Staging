@@ -9,6 +9,9 @@ import {
   isValidCommitSha,
   manifestsMatch,
   parseJsonc,
+  readTrustedFile,
+  readTrustedJson,
+  trustedRegularFileProblem,
   validateCommitSha,
   validateControlCheckout,
   validateManifestShape,
@@ -60,6 +63,71 @@ describe('release provenance validation', () => {
 
       writeFileSync(path.join(repo.root, 'docs/untracked.json'), '{}\n')
       expect(validateTrackedCleanFiles(repo.root, ['docs/untracked.json']).some((item: string) => item.includes('not tracked'))).toBe(true)
+    } finally {
+      repo.cleanup()
+    }
+  })
+
+  it('rejects symlinked, directory, missing, absolute, and escaping trusted control paths', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'lantern-trusted-file-test-'))
+    const outside = mkdtempSync(path.join(tmpdir(), 'lantern-trusted-outside-test-'))
+    try {
+      mkdirSync(path.join(root, 'docs'))
+      writeFileSync(path.join(root, 'docs', 'state.json'), '{"approved":true}\n')
+      symlinkSync('state.json', path.join(root, 'docs', 'link.json'))
+      mkdirSync(path.join(root, 'docs', 'directory.json'))
+      writeFileSync(path.join(outside, 'outside.json'), '{"outside":true}\n')
+      symlinkSync(outside, path.join(root, 'docs', 'escape'))
+
+      expect(readTrustedFile(root, 'docs/state.json', 'fixture')).toBe('{"approved":true}\n')
+      expect(readTrustedJson(root, 'docs/state.json', 'fixture')).toEqual({ approved: true })
+      expect(() => readTrustedJson(root, 'docs/link.json', 'fixture'))
+        .toThrow(/fixture: must be a regular file, not a symbolic link/)
+      expect(() => readTrustedJson(root, 'docs/directory.json', 'fixture'))
+        .toThrow(/fixture: must be a regular file/)
+      expect(() => readTrustedJson(root, 'docs/missing.json', 'fixture'))
+        .toThrow(/fixture: file is missing/)
+      expect(() => readTrustedJson(root, '../outside.json', 'fixture'))
+        .toThrow(/fixture: path escapes the repository/)
+      expect(() => readTrustedJson(root, path.join(outside, 'outside.json'), 'fixture'))
+        .toThrow(/fixture: path must be repository-relative/)
+      expect(() => readTrustedJson(root, 'docs\\state.json', 'fixture'))
+        .toThrow(/fixture: path must be repository-relative/)
+      expect(() => readTrustedJson(root, 'docs/escape/outside.json', 'fixture'))
+        .toThrow(/fixture: resolves outside the repository/)
+
+      expect(trustedRegularFileProblem(root, 'docs/state.json', 'control file')).toBeNull()
+      expect(trustedRegularFileProblem(root, 'docs/link.json', 'control file'))
+        .toBe('control file: docs/link.json must be a regular file, not a symbolic link')
+      expect(trustedRegularFileProblem(root, 'docs/directory.json', 'control file'))
+        .toBe('control file: docs/directory.json must be a regular file')
+      expect(trustedRegularFileProblem(root, '../outside.json', 'control file'))
+        .toBe('control file: ../outside.json path escapes the repository')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects symlinked, directory, absolute, and escaping tracked control paths', () => {
+    const repo = createTempGitRepo()
+    try {
+      const docs = path.join(repo.root, 'docs')
+      writeFileSync(path.join(docs, 'state.json'), '{}\n')
+      symlinkSync('state.json', path.join(docs, 'link.json'))
+      mkdirSync(path.join(docs, 'directory.json'))
+
+      const problems = validateTrackedCleanFiles(repo.root, [
+        'docs/link.json',
+        'docs/directory.json',
+        '../outside.json',
+        path.join(tmpdir(), 'absolute.json'),
+      ]).join('\n')
+
+      expect(problems).toContain('control file: docs/link.json must be a regular file, not a symbolic link')
+      expect(problems).toContain('control file: docs/directory.json must be a regular file')
+      expect(problems).toContain('control file: ../outside.json path escapes the repository')
+      expect(problems).toContain('path must be repository-relative')
     } finally {
       repo.cleanup()
     }

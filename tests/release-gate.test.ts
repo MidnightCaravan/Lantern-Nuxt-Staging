@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -248,6 +248,45 @@ describe('release gate evaluation', () => {
       expect(output).not.toContain(head)
     } finally {
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('fails release:check when release state or sign-off is a symlink or non-regular file', () => {
+    for (const [fileName, label] of [
+      ['release-gates.json', 'release state'],
+      ['release-signoff.json', 'release sign-off'],
+    ] as const) {
+      for (const variant of ['symlink', 'directory'] as const) {
+        const root = mkdtempSync(path.join(tmpdir(), 'lantern-release-gate-file-type-'))
+        try {
+          const docs = path.join(root, 'docs')
+          mkdirSync(docs)
+          writeFileSync(path.join(docs, 'release-gates.json'), `${JSON.stringify(readyState, null, 2)}\n`)
+          writeFileSync(path.join(docs, 'release-signoff.json'), `${JSON.stringify(fullSignoff, null, 2)}\n`)
+
+          const target = path.join(docs, fileName)
+          if (variant === 'symlink') {
+            const linkedContent = path.join(docs, `target-${fileName}`)
+            writeFileSync(linkedContent, readFileSync(target))
+            rmSync(target)
+            symlinkSync(linkedContent, target)
+          } else {
+            rmSync(target)
+            mkdirSync(target)
+          }
+
+          const result = spawnSync(process.execPath, [GATE_SCRIPT], { cwd: root, encoding: 'utf8' })
+          const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`
+          expect(result.status, `${label} ${variant}`).not.toBe(0)
+          expect(output, `${label} ${variant}`).toContain(`${label}:`)
+          expect(output, `${label} ${variant}`).toMatch(
+            variant === 'symlink' ? /must be a regular file, not a symbolic link/ : /must be a regular file/,
+          )
+          expect(output).not.toContain('Lantern release gates: READY.')
+        } finally {
+          rmSync(root, { recursive: true, force: true })
+        }
+      }
     }
   })
 

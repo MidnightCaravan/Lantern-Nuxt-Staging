@@ -205,6 +205,62 @@ describe('B1 release candidate manifest assessment', () => {
     }
   })
 
+  it('rejects symlinked or non-regular release state and sign-off controls', async () => {
+    for (const [fileName, label] of [
+      ['release-gates.json', 'release state'],
+      ['release-signoff.json', 'release sign-off'],
+    ] as const) {
+      for (const variant of ['symlink', 'directory'] as const) {
+        const repo = createManifestRepo()
+        commitReleaseControls(repo, { sourceCommit: repo.sourceCommit })
+        const target = path.join(repo.root, 'docs', fileName)
+        if (variant === 'symlink') {
+          const targetCopy = path.join(repo.root, 'docs', `target-${fileName}`)
+          writeFileSync(targetCopy, readFileSync(target))
+          rmSync(target)
+          symlinkSync(targetCopy, target)
+        } else {
+          rmSync(target)
+          mkdirSync(target)
+        }
+
+        await expect(buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' }))
+          .rejects.toThrow(new RegExp(
+            variant === 'symlink'
+              ? `${label}: must be a regular file, not a symbolic link`
+              : `${label}: must be a regular file`,
+          ))
+        expect(existsSync(path.join(repo.root, '.cache', 'b1-release-candidate-manifest.json'))).toBe(false)
+      }
+    }
+  })
+
+  it('reports symlinked or non-regular candidate release manifests as unverified', async () => {
+    for (const variant of ['symlink', 'directory'] as const) {
+      const repo = createManifestRepo()
+      commitReleaseControls(repo, { sourceCommit: repo.sourceCommit })
+      const output = path.join(repo.root, '.output')
+      mkdirSync(output, { recursive: true })
+      writeFileSync(path.join(output, 'index.txt'), 'artifact\n')
+      const manifestPath = path.join(output, 'release-manifest.json')
+      if (variant === 'symlink') {
+        const target = path.join(repo.root, 'docs', 'artifact-target.json')
+        writeFileSync(target, '{}\n')
+        symlinkSync(target, manifestPath)
+      } else {
+        mkdirSync(manifestPath)
+      }
+
+      const manifest = await buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+      expect(manifest.candidateArtifact.present, variant).toBe(false)
+      expect(manifest.candidateArtifact.integrityVerified, variant).toBe(false)
+      expect(manifest.candidateArtifact.integrityProblems.join('\n'), variant).toMatch(
+        variant === 'symlink' ? /symbolic link/ : /must be a regular file/,
+      )
+      expect(manifest.releaseReadinessAssessment.status, variant).toBe('blocked')
+    }
+  })
+
   it('reports dynamic dirty worktree and failing gate reasons rather than stale fixed text', async () => {
     const repo = createManifestRepo()
     commitReleaseControls(repo, { sourceCommit: repo.sourceCommit, gatePass: false })

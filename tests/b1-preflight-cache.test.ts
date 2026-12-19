@@ -508,6 +508,200 @@ describe('B1 preflight binding verification', () => {
   })
 })
 
+interface R2PublicAccessResult {
+  status: string
+  verified: boolean
+  managed_enabled: boolean | null
+  custom_domains: Array<{ domain: string; enabled: boolean }>
+  custom_domains_complete: boolean
+}
+
+function checkR2PublicAccess(
+  managedCheck: unknown,
+  managedResult: unknown,
+  customCheck: unknown,
+  customResult: unknown,
+) {
+  return runPython<R2PublicAccessResult>(
+    'module.r2_public_access_status(payload["managedCheck"], payload["managedResult"], payload["customCheck"], payload["customResult"])',
+    { managedCheck, managedResult, customCheck, customResult },
+  )
+}
+
+function checkBindingsMetadataComplete(settingsOk: unknown, bindings: unknown) {
+  return runPython<boolean>(
+    'module.is_bindings_metadata_complete(payload["settingsOk"], payload["bindings"])',
+    { settingsOk, bindings },
+  )
+}
+
+function completeBindingsOrNone(metadataComplete: unknown, bindings: unknown) {
+  return runPython<unknown>(
+    'module.complete_bindings_or_none(payload["metadataComplete"], payload["bindings"])',
+    { metadataComplete, bindings },
+  )
+}
+
+describe('B1 preflight R2 public access evaluation', () => {
+  const ok = { http_status: 200, ok: true }
+
+  it('reports no public access only when managed and custom-domain metadata are complete and disabled', () => {
+    expect(checkR2PublicAccess(
+      ok,
+      { enabled: false, domain: 'lantern-media.example.workers.dev' },
+      ok,
+      { domains: [] },
+    )).toEqual({
+      status: 'no_public_access_enabled',
+      verified: true,
+      managed_enabled: false,
+      custom_domains: [],
+      custom_domains_complete: true,
+    })
+
+    const disabledCustom = checkR2PublicAccess(
+      ok,
+      { enabled: false, domain: 'lantern-media.example.workers.dev' },
+      ok,
+      {
+        domains: [
+          { domain: 'media.lantern.example', enabled: false, secret: 'do-not-copy' },
+          { domain: 'alt.lantern.example', enabled: false },
+        ],
+      },
+    )
+    expect(disabledCustom.status).toBe('no_public_access_enabled')
+    expect(disabledCustom.custom_domains).toEqual([
+      { domain: 'media.lantern.example', enabled: false },
+      { domain: 'alt.lantern.example', enabled: false },
+    ])
+  })
+
+  it('reports enabled public access when managed r2.dev or any custom domain is enabled', () => {
+    expect(checkR2PublicAccess(
+      ok,
+      { enabled: true, domain: 'lantern-media.example.workers.dev' },
+      ok,
+      { domains: [] },
+    ).status).toBe('public_access_enabled')
+
+    expect(checkR2PublicAccess(
+      ok,
+      { enabled: false, domain: 'lantern-media.example.workers.dev' },
+      ok,
+      { domains: [{ domain: 'media.lantern.example', enabled: true }] },
+    ).status).toBe('public_access_enabled')
+  })
+
+  it('stays UNVERIFIED when the custom-domain response lacks an actual domains array', () => {
+    const managed = { enabled: false, domain: 'lantern-media.example.workers.dev' }
+    for (const customResult of [
+      null,
+      {},
+      { domains: null },
+      { domains: {} },
+      { domains: 'empty' },
+      [{ domain: 'media.lantern.example', enabled: false }],
+    ]) {
+      const result = checkR2PublicAccess(ok, managed, ok, customResult)
+      expect(result.status, JSON.stringify(customResult)).toBe('UNVERIFIED')
+      expect(result.verified, JSON.stringify(customResult)).toBe(false)
+      expect(result.custom_domains_complete).toBe(false)
+    }
+  })
+
+  it('stays UNVERIFIED when any custom-domain entry is malformed or incomplete', () => {
+    const managed = { enabled: false, domain: 'lantern-media.example.workers.dev' }
+    for (const customResult of [
+      { domains: [null] },
+      { domains: ['media.lantern.example'] },
+      { domains: [{}] },
+      { domains: [{ domain: 'media.lantern.example' }] },
+      { domains: [{ enabled: false }] },
+      { domains: [{ domain: '', enabled: false }] },
+      { domains: [{ domain: '   ', enabled: false }] },
+      { domains: [{ domain: 123, enabled: false }] },
+      { domains: [{ domain: 'media.lantern.example', enabled: 'false' }] },
+      { domains: [{ domain: 'media.lantern.example', enabled: 0 }] },
+      { domains: [
+        { domain: 'media.lantern.example', enabled: false },
+        { domain: 'broken.lantern.example' },
+      ] },
+    ]) {
+      const result = checkR2PublicAccess(ok, managed, ok, customResult)
+      expect(result.status, JSON.stringify(customResult)).toBe('UNVERIFIED')
+      expect(result.custom_domains_complete).toBe(false)
+    }
+  })
+
+  it('stays UNVERIFIED when either managed or custom-domain request or metadata is incomplete', () => {
+    const managed = { enabled: false, domain: 'lantern-media.example.workers.dev' }
+    const custom = { domains: [] }
+    const failed = { http_status: 403, ok: false, cloudflare_error_codes: [10000] }
+
+    for (const [managedCheck, managedResult, customCheck, customResult] of [
+      [failed, managed, ok, custom],
+      [ok, null, ok, custom],
+      [ok, {}, ok, custom],
+      [ok, { enabled: 'false' }, ok, custom],
+      [ok, { enabled: 0 }, ok, custom],
+      [ok, managed, failed, custom],
+      [ok, managed, ok, null],
+      [ok, managed, ok, {}],
+    ] as Array<[unknown, unknown, unknown, unknown]>) {
+      const result = checkR2PublicAccess(managedCheck, managedResult, customCheck, customResult)
+      expect(result.status).toBe('UNVERIFIED')
+      expect(result.verified).toBe(false)
+    }
+  })
+})
+
+describe('B1 preflight binding metadata completeness', () => {
+  it('accepts only complete binding lists with non-empty string names and types', () => {
+    expect(checkBindingsMetadataComplete(true, [])).toBe(true)
+    expect(checkBindingsMetadataComplete(true, [
+      { name: 'lantern_db', type: 'd1', database_id: 'id' },
+      { name: 'lantern_media', type: 'r2_bucket', bucket_name: 'lantern-media' },
+      { name: 'LANTERN_MEDIA_ORIGIN', type: 'service', service: 'lantern-media' },
+    ])).toBe(true)
+  })
+
+  it('marks failed settings reads, malformed lists, and malformed entries incomplete', () => {
+    for (const [settingsOk, bindings] of [
+      [false, []],
+      [null, []],
+      [1, []],
+      [true, null],
+      [true, {}],
+      [true, 'bindings'],
+      [true, ['lantern_db']],
+      [true, [null]],
+      [true, [{}]],
+      [true, [{ name: 'lantern_db' }]],
+      [true, [{ type: 'd1' }]],
+      [true, [{ name: '', type: 'd1' }]],
+      [true, [{ name: '   ', type: 'd1' }]],
+      [true, [{ name: 'lantern_db', type: '   ' }]],
+      [true, [{ name: 1, type: 'd1' }]],
+      [true, [{ name: 'lantern_db', type: 1 }]],
+      [true, [{ name: 'lantern_db', type: 'd1' }, null]],
+    ] as Array<[unknown, unknown]>) {
+      expect(checkBindingsMetadataComplete(settingsOk, bindings), JSON.stringify([settingsOk, bindings])).toBe(false)
+    }
+  })
+
+  it('exposes bindings to binding verification only when metadata is complete', () => {
+    const bindings = [{ name: 'lantern_db', type: 'd1', database_id: 'id' }]
+    expect(completeBindingsOrNone(true, bindings)).toEqual(bindings)
+    expect(completeBindingsOrNone(true, [])).toEqual([])
+    expect(completeBindingsOrNone(false, bindings)).toBeNull()
+    expect(completeBindingsOrNone(null, bindings)).toBeNull()
+    expect(completeBindingsOrNone(1, bindings)).toBeNull()
+    expect(completeBindingsOrNone(true, null)).toBeNull()
+    expect(completeBindingsOrNone(true, {})).toBeNull()
+  })
+})
+
 describe('B1 preflight script structure', () => {
   it('imports the shared evaluator and keeps the GET-only metadata allowlist', () => {
     const script = readFileSync(SCRIPT_PATH, 'utf8')
@@ -523,6 +717,9 @@ describe('B1 preflight script structure', () => {
     expect(script).toContain('binding_status(')
     expect(script).toContain('summarize_binding_statuses(')
     expect(script).toContain('production_write_flag_status(')
+    expect(script).toContain('r2_public_access_status(')
+    expect(script).toContain('is_bindings_metadata_complete(')
+    expect((script.match(/complete_bindings_or_none\(/g) ?? []).length).toBeGreaterThanOrEqual(3)
     expect(script).toContain('"configured_value_requested": False')
     expect(script).not.toContain('verified_from_worker_settings')
     expect(script).not.toContain('/d1/database/')

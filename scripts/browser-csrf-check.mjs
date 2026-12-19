@@ -26,6 +26,7 @@
  */
 import { spawn } from 'node:child_process'
 import process from 'node:process'
+import { parseWebDriverPort } from './browser-csrf-port.mjs'
 
 const requestedBase = process.argv[2] ?? 'http://127.0.0.1:8791'
 let parsedBase
@@ -49,7 +50,11 @@ if (
   process.exit(2)
 }
 const base = parsedBase.origin
-const port = process.argv[3] ?? '4455'
+const port = parseWebDriverPort(process.argv[3] ?? '4455')
+if (!port) {
+  console.error('Invalid WebDriver port. Provide a decimal TCP port between 1 and 65535.')
+  process.exit(2)
+}
 const driver = `http://127.0.0.1:${port}`
 
 let failures = 0

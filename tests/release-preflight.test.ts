@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runReleasePreflight } from '../scripts/release-preflight.mjs'
@@ -143,6 +144,76 @@ describe('release preflight', () => {
         fixture?.cleanup()
         fixture = undefined
       }
+    }
+  })
+
+  it('rejects symlinked or non-regular release state, sign-off, and artifact manifests', async () => {
+    for (const [relativePath, label] of [
+      ['docs/release-gates.json', 'release state'],
+      ['docs/release-signoff.json', 'release sign-off'],
+      ['.output/release-manifest.json', 'artifact manifest'],
+    ] as const) {
+      for (const variant of ['symlink', 'directory'] as const) {
+        const created = useFixture()
+        try {
+          const target = path.join(created.root, relativePath)
+          if (variant === 'symlink') {
+            const targetCopy = path.join(created.root, 'docs', `target-${path.basename(relativePath)}`)
+            writeFileSync(targetCopy, readFileSync(target))
+            rmSync(target)
+            symlinkSync(targetCopy, target)
+          } else {
+            rmSync(target)
+            mkdirSync(target)
+          }
+
+          const problems = await runReleasePreflight({ root: created.root })
+          const combined = problems.join('\n')
+          expect(combined, `${label} ${variant}`).toContain(`${label}:`)
+          expect(combined, `${label} ${variant}`).toMatch(
+            variant === 'symlink' ? /must be a regular file, not a symbolic link/ : /must be a regular file/,
+          )
+        } finally {
+          created.cleanup()
+          fixture = undefined
+        }
+      }
+    }
+  })
+
+  it('rejects directory, symlinked, absolute, and escaping manually reviewed manifests', async () => {
+    const created = useFixture()
+    const outside = mkdtempSync(path.join(tmpdir(), 'lantern-preflight-outside-'))
+    try {
+      writeJson(path.join(outside, 'reviewed.json'), created.manifest)
+
+      const directory = await runReleasePreflight({ root: created.root, controlManifestPath: 'docs' })
+      expect(directory.join('\n')).toContain('manually reviewed manifest: must be a regular file')
+
+      const absolute = await runReleasePreflight({
+        root: created.root,
+        controlManifestPath: path.join(outside, 'reviewed.json'),
+      })
+      expect(absolute.join('\n')).toContain('manually reviewed manifest: path must be repository-relative')
+
+      const escaping = await runReleasePreflight({
+        root: created.root,
+        controlManifestPath: path.relative(created.root, path.join(outside, 'reviewed.json')),
+      })
+      expect(escaping.join('\n')).toContain('manually reviewed manifest: path escapes the repository')
+
+      const target = path.join(created.root, 'docs', 'reviewed-target.json')
+      writeJson(target, created.manifest)
+      symlinkSync(target, path.join(created.root, 'docs', 'reviewed-link.json'))
+      const linked = await runReleasePreflight({
+        root: created.root,
+        controlManifestPath: 'docs/reviewed-link.json',
+      })
+      expect(linked.join('\n')).toContain('manually reviewed manifest: must be a regular file, not a symbolic link')
+    } finally {
+      created.cleanup()
+      fixture = undefined
+      rmSync(outside, { recursive: true, force: true })
     }
   })
 

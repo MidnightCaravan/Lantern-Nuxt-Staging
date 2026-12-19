@@ -322,6 +322,81 @@ def summarize_binding_statuses(statuses):
     return "UNVERIFIED"
 
 
+def is_bindings_metadata_complete(settings_ok, bindings):
+    """Return True only for a complete, well-formed Worker settings binding list."""
+    if settings_ok is not True or not isinstance(bindings, list):
+        return False
+    for binding in bindings:
+        if not isinstance(binding, dict):
+            return False
+        name = binding.get("name")
+        binding_type = binding.get("type")
+        if (not isinstance(name, str) or not name.strip()
+                or not isinstance(binding_type, str) or not binding_type.strip()):
+            return False
+    return True
+
+
+def complete_bindings_or_none(metadata_complete, bindings):
+    """Expose bindings to verification only when metadata is complete."""
+    if metadata_complete is True and isinstance(bindings, list):
+        return bindings
+    return None
+
+
+def r2_custom_domain_metadata(result):
+    """Return (sanitized items, complete) for R2 custom-domain metadata.
+
+    A valid empty ``domains`` array is complete. Missing or malformed arrays,
+    malformed entries, or entries without a non-empty domain string and a
+    boolean ``enabled`` flag are incomplete.
+    """
+    if not isinstance(result, dict) or not isinstance(result.get("domains"), list):
+        return [], False
+    items = []
+    complete = True
+    for domain in result["domains"]:
+        if not isinstance(domain, dict):
+            complete = False
+            continue
+        name = domain.get("domain")
+        enabled = domain.get("enabled")
+        if not isinstance(name, str) or not name.strip() or not isinstance(enabled, bool):
+            complete = False
+            continue
+        items.append({"domain": name, "enabled": enabled})
+    return items, complete
+
+
+def r2_public_access_status(managed_check, managed_result, custom_check, custom_result):
+    """Fail closed unless both managed and custom-domain evidence is complete."""
+    managed_ok = isinstance(managed_check, dict) and managed_check.get("ok") is True
+    managed_enabled = (
+        managed_result.get("enabled")
+        if managed_ok
+        and isinstance(managed_result, dict)
+        and isinstance(managed_result.get("enabled"), bool)
+        else None
+    )
+    custom_ok = isinstance(custom_check, dict) and custom_check.get("ok") is True
+    custom_items, custom_complete = (
+        r2_custom_domain_metadata(custom_result) if custom_ok else ([], False)
+    )
+    verified = managed_ok and managed_enabled is not None and custom_ok and custom_complete
+    if verified:
+        public_access = managed_enabled or any(item["enabled"] for item in custom_items)
+        status = "public_access_enabled" if public_access else "no_public_access_enabled"
+    else:
+        status = "UNVERIFIED"
+    return {
+        "status": status,
+        "verified": verified,
+        "managed_enabled": managed_enabled,
+        "custom_domains": custom_items,
+        "custom_domains_complete": custom_complete,
+    }
+
+
 def production_write_flag_status(bindings, expected_name):
     # Inspect binding names and types only. Never read or return configured values.
     if not isinstance(bindings, list):

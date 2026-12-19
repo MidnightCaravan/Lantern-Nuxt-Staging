@@ -208,6 +208,38 @@ describe('clean detached release build', () => {
     }
   })
 
+  it('refuses to read release state from symlinked or non-regular files', async () => {
+    for (const variant of ['symlink', 'directory'] as const) {
+      const repo = createTempGitRepo()
+      const { runner } = realRunner(repo.root)
+
+      try {
+        const statePath = path.join(repo.root, 'docs', 'release-gates.json')
+        if (variant === 'symlink') {
+          const targetPath = path.join(repo.root, 'docs', 'state-target.json')
+          writeFileSync(targetPath, JSON.stringify({ sourceCommit: repo.sourceCommit }))
+          symlinkSync(targetPath, statePath)
+        } else {
+          mkdirSync(statePath)
+        }
+
+        await expect(buildRelease({
+          root: repo.root,
+          runCommand: runner,
+        })).rejects.toThrow(
+          new RegExp(
+            variant === 'symlink'
+              ? 'release state: must be a regular file, not a symbolic link'
+              : 'release state: must be a regular file',
+          ),
+        )
+        expect(existsSync(path.join(repo.root, '.output'))).toBe(false)
+      } finally {
+        repo.cleanup()
+      }
+    }
+  })
+
   it('refuses to overwrite stale root .output', async () => {
     const repo = createTempGitRepo()
     mkdirSync(path.join(repo.root, '.output'), { recursive: true })

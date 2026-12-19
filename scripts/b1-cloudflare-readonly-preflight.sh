@@ -76,7 +76,10 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "scripts"))
 from b1_preflight_cache import (  # noqa: E402
     binding_status,
+    complete_bindings_or_none,
+    is_bindings_metadata_complete,
     production_write_flag_status,
+    r2_public_access_status,
     safe_cache_options,
     safe_entrypoints,
     summarize_binding_statuses,
@@ -220,18 +223,20 @@ report = {
 r2_base = "/accounts/" + ACCOUNT_ID + "/r2/buckets/lantern-media/domains/"
 r2_managed_check, r2_managed_result, _ = get(r2_base + "managed")
 r2_custom_check, r2_custom_result, _ = get(r2_base + "custom")
-managed_enabled = r2_managed_result.get("enabled") if isinstance(r2_managed_result, dict) and isinstance(r2_managed_result.get("enabled"), bool) else None
-custom_domains = r2_custom_result.get("domains", []) if isinstance(r2_custom_result, dict) and isinstance(r2_custom_result.get("domains"), list) else []
-safe_custom_domains = [
-    {key: domain[key] for key in ("domain", "enabled") if isinstance(domain.get(key), (str, bool))}
-    for domain in custom_domains if isinstance(domain, dict)
-]
-custom_flags = [domain.get("enabled") for domain in safe_custom_domains if isinstance(domain.get("enabled"), bool)]
-r2_privacy_verified = r2_managed_check["ok"] and r2_custom_check["ok"] and managed_enabled is not None and len(safe_custom_domains) == len(custom_domains) and len(custom_flags) == len(safe_custom_domains)
+r2_privacy = r2_public_access_status(
+    r2_managed_check,
+    r2_managed_result,
+    r2_custom_check,
+    r2_custom_result,
+)
 report["checks"]["production_r2_public_access"] = {
-    "managed_r2_dev": {**r2_managed_check, "enabled": managed_enabled, "domain": r2_managed_result.get("domain") if isinstance(r2_managed_result, dict) and isinstance(r2_managed_result.get("domain"), str) else None},
-    "custom_domains": {**r2_custom_check, "items": safe_custom_domains},
-    "status": "no_public_access_enabled" if r2_privacy_verified and not managed_enabled and not any(custom_flags) else ("public_access_enabled" if r2_privacy_verified else "UNVERIFIED"),
+    "managed_r2_dev": {
+        **r2_managed_check,
+        "enabled": r2_privacy["managed_enabled"],
+        "domain": r2_managed_result.get("domain") if isinstance(r2_managed_result, dict) and isinstance(r2_managed_result.get("domain"), str) else None,
+    },
+    "custom_domains": {**r2_custom_check, "items": r2_privacy["custom_domains"]},
+    "status": r2_privacy["status"],
     "object_requests_performed": False,
 }
 
@@ -283,14 +288,9 @@ for worker_name in worker_names:
     settings_check, settings_result, _ = get(base + "/settings")
     settings_bindings = result_value(settings_result, "bindings", None)
     safe_settings_bindings = [safe_binding(b) for b in settings_bindings if isinstance(b, dict)] if isinstance(settings_bindings, list) else None
-    bindings_metadata_complete = (
-        settings_check["ok"]
-        and isinstance(settings_bindings, list)
-        and len(safe_settings_bindings or []) == len(settings_bindings)
-        and all(
-            isinstance(binding.get("name"), str) and isinstance(binding.get("type"), str)
-            for binding in (safe_settings_bindings or [])
-        )
+    bindings_metadata_complete = is_bindings_metadata_complete(
+        settings_check.get("ok") is True,
+        settings_bindings,
     )
     safe_cache_options_value = safe_cache_options(result_value(settings_result, "cache_options"))
     version_details = [
@@ -336,8 +336,12 @@ for worker_name in worker_names:
     cache_summary = summarize_worker_cache(safe_cache_options_value, active_versions)
     cache_summaries[worker_name] = cache_summary
     if worker_name == "lantern":
-        if settings_check["ok"] and isinstance(safe_settings_bindings, list):
-            media_bindings = [b for b in safe_settings_bindings if b.get("name") == "LANTERN_MEDIA_ORIGIN" and b.get("type") == "service"]
+        complete_settings_bindings = complete_bindings_or_none(
+            bindings_metadata_complete,
+            safe_settings_bindings,
+        )
+        if complete_settings_bindings is not None:
+            media_bindings = [b for b in complete_settings_bindings if b.get("name") == "LANTERN_MEDIA_ORIGIN" and b.get("type") == "service"]
             report["checks"]["lantern_media_service_binding"] = {
                 "binding_name": "LANTERN_MEDIA_ORIGIN",
                 "expected_service": "lantern-media",
@@ -350,10 +354,10 @@ for worker_name in worker_names:
                 "expected_service": "lantern-media",
                 "status": "UNVERIFIED",
             }
-        d1_bindings = [b for b in (safe_settings_bindings or []) if b.get("type") == "d1"]
+        d1_bindings = [b for b in complete_settings_bindings if b.get("type") == "d1"] if complete_settings_bindings is not None else None
         expected_d1_id = "bf50e1be-81d7-4cd1-b082-8aa03a784860"
         d1_result = binding_status(
-            safe_settings_bindings if settings_check["ok"] else None,
+            complete_settings_bindings,
             "d1",
             "lantern_db",
             ("database_id", "id"),
@@ -401,7 +405,10 @@ report["checks"]["production_r2_binding_metadata"] = {
 for worker_name in worker_names:
     worker_check = report["checks"].get("worker_" + worker_name.replace("-", "_"), {})
     settings = worker_check.get("settings", {})
-    bindings = settings.get("bindings") if settings.get("ok") and isinstance(settings.get("bindings"), list) else None
+    bindings = complete_bindings_or_none(
+        settings.get("ok") is True and settings.get("bindings_metadata_complete") is True,
+        settings.get("bindings"),
+    )
     r2_bindings = [b for b in bindings if b.get("type") == "r2_bucket"] if isinstance(bindings, list) else None
     r2_result = binding_status(
         bindings,
@@ -427,10 +434,9 @@ report["checks"]["production_r2_binding_metadata"]["status"] = summarize_binding
 # request, copy, log, or persist the configured value.
 lantern_check = report["checks"].get("worker_lantern", {})
 lantern_settings = lantern_check.get("settings", {})
-write_flag_bindings = (
-    lantern_settings.get("bindings")
-    if lantern_settings.get("ok") and lantern_settings.get("bindings_metadata_complete") is True
-    else None
+write_flag_bindings = complete_bindings_or_none(
+    lantern_settings.get("ok") is True and lantern_settings.get("bindings_metadata_complete") is True,
+    lantern_settings.get("bindings"),
 )
 report["checks"]["production_write_flag"] = {
     "worker": "lantern",
@@ -445,10 +451,11 @@ report["checks"]["production_write_flag"] = {
 # called.
 lantern = report["checks"].get("worker_lantern", {})
 lantern_settings = lantern.get("settings", {})
-settings_bindings = lantern_settings.get("bindings")
-if (lantern_settings.get("ok")
-        and lantern_settings.get("bindings_metadata_complete") is True
-        and isinstance(settings_bindings, list)):
+settings_bindings = complete_bindings_or_none(
+    lantern_settings.get("ok") is True and lantern_settings.get("bindings_metadata_complete") is True,
+    lantern_settings.get("bindings"),
+)
+if settings_bindings is not None:
     secret_bindings = [b for b in settings_bindings if b.get("type") in ("secret_text", "secret_key")]
     secret_names = [b.get("name") for b in secret_bindings if isinstance(b.get("name"), str)]
     report["secret_presence"] = {

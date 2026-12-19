@@ -14,6 +14,7 @@ import {
   computeFileHash,
   computeSourceTreeHash,
   manifestsMatch,
+  readTrustedJson,
   validateManifestShape,
   validateProductionConfig,
 } from './release-provenance.mjs'
@@ -64,6 +65,15 @@ async function readJsonIfPresent(file) {
   }
 }
 
+function readTrustedJsonIfPresent(root, relativePath, label) {
+  try {
+    return readTrustedJson(root, relativePath, label)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null
+    throw error
+  }
+}
+
 async function readTextIfPresent(file) {
   try {
     return await readFile(file, 'utf8')
@@ -94,14 +104,9 @@ function parseJsonc(source) {
 
 async function collectArtifactState(root, head) {
   const relativePath = ARTIFACT_DIRECTORY + '/' + ARTIFACT_MANIFEST_NAME
-  const manifestPath = path.join(root, relativePath)
   let manifest
   try {
-    const manifestStat = await lstat(manifestPath)
-    if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
-      throw new Error('candidate release manifest must be a regular file; symlinks are not permitted')
-    }
-    manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+    manifest = readTrustedJson(root, relativePath, 'candidate release manifest')
   } catch (error) {
     const missing = error?.code === 'ENOENT'
     return {
@@ -381,8 +386,8 @@ export async function buildManifest(root, options = {}) {
 
   const head = git(root, ['rev-parse', 'HEAD']).trim()
   const branch = git(root, ['branch', '--show-current']).trim() || null
-  const releaseState = (await readJsonIfPresent(path.join(root, 'docs/release-gates.json'))) ?? {}
-  const signoff = await readJsonIfPresent(path.join(root, 'docs/release-signoff.json'))
+  const releaseState = readTrustedJsonIfPresent(root, 'docs/release-gates.json', 'release state') ?? {}
+  const signoff = readTrustedJsonIfPresent(root, 'docs/release-signoff.json', 'release sign-off')
   const configuredSourceCommit = typeof releaseState.sourceCommit === 'string' ? releaseState.sourceCommit : null
 
   let sourceCommitIsAncestor = false

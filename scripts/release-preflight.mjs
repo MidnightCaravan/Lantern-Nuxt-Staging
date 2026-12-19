@@ -1,5 +1,4 @@
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { evaluateReleaseGates } from './release-gate-core.mjs'
@@ -14,6 +13,7 @@ import {
   computeSourceTreeHash,
   isValidCommitSha,
   manifestsMatch,
+  readTrustedJson,
   validateManifestShape,
   validateProductionConfig,
   validateTrackedCleanFiles,
@@ -26,17 +26,30 @@ const CONTROL_FILES = [
   MEDIA_RELEASE_CONFIG_PATH,
 ]
 
-async function readJson(file) {
+function readJson(root, relativePath, label) {
   try {
-    return { exists: true, value: JSON.parse(await readFile(file, 'utf8')) }
+    return { exists: true, value: readTrustedJson(root, relativePath, label) }
   } catch (error) {
     if (error?.code === 'ENOENT') return { exists: false, value: null }
+    if (error instanceof SyntaxError) {
+      return {
+        exists: true,
+        value: null,
+        error: new Error(`${label}: could not be parsed (${error.message})`),
+      }
+    }
     return { exists: true, value: null, error }
   }
 }
 
+function errorProblem(label, error) {
+  if (!error) return []
+  const message = String(error?.message ?? error)
+  return [message.startsWith(`${label}:`) ? message : `${label}: ${message}`]
+}
+
 function readProblem(label, result) {
-  if (result.error) return [`${label}: could not be parsed (${result.error?.message ?? result.error})`]
+  if (result.error) return errorProblem(label, result.error)
   if (!result.exists) return [`${label}: file is missing`]
   return []
 }
@@ -71,20 +84,20 @@ export async function runReleasePreflight(options = {}) {
     controlManifestPath = null,
   } = options
 
-  const stateResult = await readJson(path.join(root, 'docs/release-gates.json'))
-  const signoffResult = await readJson(path.join(root, 'docs/release-signoff.json'))
-  const artifactManifestResult = await readJson(path.join(root, artifactDirectory, ARTIFACT_MANIFEST_NAME))
+  const stateResult = readJson(root, 'docs/release-gates.json', 'release state')
+  const signoffResult = readJson(root, 'docs/release-signoff.json', 'release sign-off')
+  const artifactManifestResult = readJson(
+    root,
+    `${artifactDirectory}/${ARTIFACT_MANIFEST_NAME}`,
+    'artifact manifest',
+  )
   const reviewedManifestResult = controlManifestPath
-    ? await readJson(path.resolve(root, controlManifestPath))
+    ? readJson(root, controlManifestPath, 'manually reviewed manifest')
     : null
 
   const problems = [
     ...readProblem('release state', stateResult),
-    ...await Promise.resolve(
-      signoffResult.error
-        ? [`release sign-off: could not be parsed (${signoffResult.error?.message ?? signoffResult.error})`]
-        : [],
-    ),
+    ...errorProblem('release sign-off', signoffResult.error),
     ...readProblem('artifact manifest', artifactManifestResult),
   ]
   if (reviewedManifestResult) {
@@ -216,10 +229,11 @@ async function main() {
     process.exit(1)
   }
 
-  const manifest = JSON.parse(await readFile(
-    path.join(process.cwd(), args['artifact-dir'], ARTIFACT_MANIFEST_NAME),
-    'utf8',
-  ))
+  const manifest = readTrustedJson(
+    process.cwd(),
+    `${args['artifact-dir']}/${ARTIFACT_MANIFEST_NAME}`,
+    'artifact manifest',
+  )
   console.log(`LANTERN_RELEASE_PREFLIGHT_OK source=${manifest.sourceCommit} artifact=${manifest.artifactHash} build=${manifest.buildId}`)
   console.log('No deployment was performed. Deployment remains subject to separate owner authorization.')
 }

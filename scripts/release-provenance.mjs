@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 
 export const FULL_COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/
@@ -78,12 +78,83 @@ export function validateControlCheckout(root, controlSha) {
   return problems
 }
 
+function trustedRelativePath(root, relativePath, label) {
+  if (typeof relativePath !== 'string' || !relativePath.trim()) {
+    throw new Error(`${label}: a repository-relative path is required`)
+  }
+  if (path.isAbsolute(relativePath) || relativePath.includes('\\') || relativePath.includes('\0')) {
+    throw new Error(`${label}: path must be repository-relative`)
+  }
+  const resolvedRoot = path.resolve(root)
+  const resolved = path.resolve(resolvedRoot, relativePath)
+  if (resolved !== resolvedRoot && !resolved.startsWith(`${resolvedRoot}${path.sep}`)) {
+    throw new Error(`${label}: path escapes the repository`)
+  }
+  return { resolvedRoot, resolved }
+}
+
+/**
+ * Validate that a release-control or artifact-manifest path is a regular,
+ * non-symlink file inside the trusted worktree before it is read.
+ */
+export function assertTrustedRegularFile(root, relativePath, label = 'file') {
+  const { resolvedRoot, resolved } = trustedRelativePath(root, relativePath, label)
+  let fileStat
+  try {
+    fileStat = lstatSync(resolved)
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      const missing = new Error(`${label}: file is missing`)
+      missing.code = 'ENOENT'
+      throw missing
+    }
+    throw new Error(`${label}: could not be inspected (${error?.message ?? error})`)
+  }
+  if (fileStat.isSymbolicLink()) {
+    throw new Error(`${label}: must be a regular file, not a symbolic link`)
+  }
+  if (!fileStat.isFile()) {
+    throw new Error(`${label}: must be a regular file`)
+  }
+  try {
+    const real = realpathSync(resolved)
+    const realRoot = realpathSync(resolvedRoot)
+    if (real !== realRoot && !real.startsWith(`${realRoot}${path.sep}`)) {
+      throw new Error(`${label}: resolves outside the repository`)
+    }
+  } catch (error) {
+    if (error?.message?.startsWith(`${label}:`)) throw error
+    throw new Error(`${label}: could not be resolved (${error?.message ?? error})`)
+  }
+  return resolved
+}
+
+export function readTrustedFile(root, relativePath, label = 'file') {
+  return readFileSync(assertTrustedRegularFile(root, relativePath, label), 'utf8')
+}
+
+export function readTrustedJson(root, relativePath, label = 'file') {
+  return JSON.parse(readTrustedFile(root, relativePath, label))
+}
+
+export function trustedRegularFileProblem(root, relativePath, label = 'file') {
+  try {
+    assertTrustedRegularFile(root, relativePath, label)
+    return null
+  } catch (error) {
+    if (error?.code === 'ENOENT') return `${label}: ${relativePath} is missing`
+    const prefix = `${label}:`
+    const message = String(error?.message ?? error)
+    return `${label}: ${relativePath} ${message.startsWith(prefix) ? message.slice(prefix.length).trim() : message}`
+  }
+}
+
 export function validateTrackedCleanFiles(root, relativePaths) {
   const problems = []
   for (const relativePath of relativePaths) {
-    const absolutePath = path.resolve(root, relativePath)
-    if (!existsSync(absolutePath)) {
-      problems.push(`control file: ${relativePath} is missing`)
+    const fileProblem = trustedRegularFileProblem(root, relativePath, 'control file')
+    if (fileProblem) {
+      problems.push(fileProblem)
       continue
     }
     try {
