@@ -150,6 +150,36 @@ def safe_entrypoints(value, version_cache=None, settings_cache=None):
     return records
 
 
+def summarize_version_cache(version_id, page_state, settings_cache=None):
+    """Summarize one version from the metadata-only version list pages.
+
+    Entrypoints inherit the sanitized Worker-settings cache metadata when the
+    version itself does not set global cache options, matching the aggregate
+    evaluator's precedence and fail-closed behavior.
+    """
+    state = page_state if isinstance(page_state, dict) else {}
+    index = state.get("index") if isinstance(state.get("index"), dict) else {}
+    item = index.get(version_id)
+    if isinstance(item, dict):
+        version_cache = safe_cache_options(item.get("cache_options"))
+        settings_options = safe_cache_options(settings_cache)
+        return {
+            "status": "verified_from_metadata_list",
+            "version_id": item.get("id", version_id),
+            "number": item.get("number"),
+            "created_on": item.get("created_on"),
+            "cache_options": version_cache,
+            "entrypoints": safe_entrypoints(item.get("exports"), version_cache, settings_options),
+        }
+    return {
+        "status": "UNVERIFIED",
+        "version_id": version_id,
+        "reason": "not present in the retrieved metadata-only version list pages; no version detail or content endpoint was called",
+        "list_complete": bool(state.get("complete")),
+        "pages_inspected": state.get("pages_inspected", 0),
+    }
+
+
 def summarize_worker_cache(settings_cache, active_versions):
     """Summarize effective cache state across every active Worker version.
 

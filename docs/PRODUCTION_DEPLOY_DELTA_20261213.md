@@ -124,14 +124,14 @@ Related deltas:
 - `server/api/staging-media.get.ts:21-26,36` — staging preview now requires a
   `works.cover` reference owned by the session and returns `private, no-store`
   (was `private, max-age=300` with no ownership check).
-- `server/api/studio/works/[workId]/delete.post.ts` — draft deletion now
-  removes only comic pages and a strictly-validated single-segment cover key,
-  and **no longer deletes the `video_path` object** that `f62b0ab` removed.
-  Row deletion order still follows the cited Flask reference
-  (`lantern_works.py:513-558`). Effect: draft video objects can be orphaned in
-  R2 after deletion. This is a storage/hygiene difference, not an access
-  difference, and no Flask-source basis for dropping video cleanup is recorded
-  in the code.
+- `server/api/studio/works/[workId]/delete.post.ts` and
+  `server/api/dashboard/works/[id]/delete.post.ts` — draft deletion removes
+  comic pages only when they use the canonical nested layout
+  `uploads/comics/<workId>/<episodeId>/page-<n>-<16 hex>.<ext>`, plus strictly
+  validated single-segment cover and `video_path` keys. Both handlers fail
+  closed before the ordered D1 deletion batch
+  (`lantern_works.py:513-558`) if R2 cleanup fails, leaving the draft rows
+  intact. Draft video objects are therefore removed rather than orphaned in R2.
 
 Security effect: the deployed build makes every existing R2 key that the
 Flask media origin can resolve publicly readable for one year, including
@@ -245,9 +245,10 @@ and it was not re-run for this documentation update.
    pins `962cd95` and the four-role sign-off model, while `origin/main` holds
    the 2026-11-27 single-owner records. Importing them is a gate-state change
    and needs explicit authorization; nothing was imported.
-6. **Decide draft-delete video cleanup.** The worktree stops deleting
-   `video_path` objects, unlike the deployed build. Either restore cleanup or
-   accept orphaned R2 objects with a documented rationale.
+6. **Draft-delete video cleanup is resolved.** The current worktree restores
+   strict cleanup of `video_path` objects (alongside cover and canonical
+   comic-page keys) in both deletion handlers before rows are deleted; no
+   orphaned draft-video decision remains.
 7. **Produce artifact-bound provenance for the next candidate.** Build a
    pinned commit with the now-available provenance tooling and retain
    `release-manifest.json`, so a future deployment can be tied to code by hash

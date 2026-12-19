@@ -180,6 +180,31 @@ describe('B1 release candidate manifest assessment', () => {
     expect(existsSync(path.join(repo.root, 'docs', 'b1-release-candidate-manifest.json'))).toBe(false)
   })
 
+  it('rejects symlinked or non-regular production and media configs before building a manifest', async () => {
+    for (const [configName, label] of [
+      ['wrangler.release.jsonc', 'production release config'],
+      ['wrangler.media-release.jsonc', 'media release config'],
+    ]) {
+      for (const variant of ['symlink', 'directory'] as const) {
+        const repo = createManifestRepo()
+        const configPath = path.join(repo.root, configName)
+        if (variant === 'symlink') {
+          const targetPath = path.join(repo.root, 'docs', `approved-${configName}`)
+          writeFileSync(targetPath, readFileSync(configPath))
+          rmSync(configPath)
+          symlinkSync(targetPath, configPath)
+        } else {
+          rmSync(configPath)
+          mkdirSync(configPath)
+        }
+
+        await expect(buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' }))
+          .rejects.toThrow(new RegExp(`${label} must be a regular file; symbolic links are not permitted`))
+        expect(existsSync(path.join(repo.root, '.cache', 'b1-release-candidate-manifest.json'))).toBe(false)
+      }
+    }
+  })
+
   it('reports dynamic dirty worktree and failing gate reasons rather than stale fixed text', async () => {
     const repo = createManifestRepo()
     commitReleaseControls(repo, { sourceCommit: repo.sourceCommit, gatePass: false })

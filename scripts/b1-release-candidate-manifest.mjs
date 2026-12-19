@@ -73,6 +73,20 @@ async function readTextIfPresent(file) {
   }
 }
 
+async function readConfigTextIfPresent(file, label) {
+  let fileStat
+  try {
+    fileStat = await lstat(file)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null
+    throw error
+  }
+  if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+    throw new Error(`${label} must be a regular file; symbolic links are not permitted`)
+  }
+  return readFile(file, 'utf8')
+}
+
 function parseJsonc(source) {
   if (typeof source !== 'string') return null
   return JSON.parse(source.split('\n').filter((line) => !/^\s*\/\//.test(line)).join('\n'))
@@ -356,6 +370,14 @@ export async function writeManifest(root, outputArg, manifest) {
 export async function buildManifest(root, options = {}) {
   const outputArg = options.outputArg ?? '.cache/b1-release-candidate-manifest.json'
   await resolveManifestOutput(root, outputArg)
+  const releaseWrangler = parseJsonc(await readConfigTextIfPresent(
+    path.join(root, 'wrangler.release.jsonc'),
+    'production release config',
+  ))
+  const mediaWrangler = parseJsonc(await readConfigTextIfPresent(
+    path.join(root, 'wrangler.media-release.jsonc'),
+    'media release config',
+  ))
 
   const head = git(root, ['rev-parse', 'HEAD']).trim()
   const branch = git(root, ['branch', '--show-current']).trim() || null
@@ -421,8 +443,6 @@ export async function buildManifest(root, options = {}) {
   }
 
   const rootWrangler = await readJsonIfPresent(path.join(root, 'wrangler.json'))
-  const releaseWrangler = parseJsonc(await readTextIfPresent(path.join(root, 'wrangler.release.jsonc')))
-  const mediaWrangler = parseJsonc(await readTextIfPresent(path.join(root, 'wrangler.media-release.jsonc')))
   const gateCheckSource = await readTextIfPresent(path.join(root, 'scripts/release-gate.mjs'))
   const artifact = await collectArtifactState(root, head)
   const localRuntimeChanges = worktreeFiles.filter((file) => isRuntimeAffectingPath(file.path)).map((file) => file.path)

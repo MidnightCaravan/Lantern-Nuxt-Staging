@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runReleasePreflight } from '../scripts/release-preflight.mjs'
@@ -111,6 +111,39 @@ describe('release preflight', () => {
     useFixture()
     const problems = await runReleasePreflight({ root: fixture!.root, artifactDirectory: '.verified-output' })
     expect(problems.some((item: string) => item.includes('artifact manifest: file is missing'))).toBe(true)
+  })
+
+  it('rejects symlinked or non-regular production and media configs during hash checks', async () => {
+    for (const [configName, label] of [
+      ['wrangler.release.jsonc', 'production config'],
+      ['wrangler.media-release.jsonc', 'media config'],
+    ]) {
+      for (const variant of ['symlink', 'directory'] as const) {
+        useFixture()
+        const configPath = path.join(fixture!.root, configName)
+        if (variant === 'symlink') {
+          const targetPath = path.join(fixture!.root, 'docs', `approved-${configName}`)
+          writeFileSync(targetPath, readFileSync(configPath))
+          rmSync(configPath)
+          symlinkSync(targetPath, configPath)
+        } else {
+          rmSync(configPath)
+          mkdirSync(configPath)
+        }
+
+        const problems = await runReleasePreflight({ root: fixture!.root })
+        const combined = problems.join('\n')
+        expect(combined).toContain(`${label}: ${configName}`)
+        expect(combined).toMatch(
+          variant === 'symlink' ? /must be a regular file, not a symbolic link/ : /must be a regular file/,
+        )
+        if (variant === 'symlink') {
+          expect(combined).toMatch(/current configuration file could not be hashed.*symbolic link/)
+        }
+        fixture?.cleanup()
+        fixture = undefined
+      }
+    }
   })
 
   it('fails when the approved A1 media Worker config is missing', async () => {

@@ -155,6 +155,7 @@ describe('A1 production media Worker', () => {
 
   it('inspects only the metadata-only version list and keeps GET-only, UNVERIFIED semantics', async () => {
     const script = await read('scripts/b1-cloudflare-readonly-preflight.sh')
+    const cacheHelpers = await read('scripts/b1_preflight_cache.py')
     const embedded = script.split("python3 - <<'PY'")[1] ?? ''
 
     // Version metadata comes from the list endpoint that accepts Workers
@@ -168,7 +169,8 @@ describe('A1 production media Worker', () => {
     // Workers Cache is read from the documented metadata fields only.
     expect(embedded).toContain('cache_options')
     expect(embedded).toContain('cross_version_cache')
-    expect(embedded).toContain('exports')
+    expect(embedded).toContain('summarize_version_cache')
+    expect(cacheHelpers).toContain('exports')
 
     // Zone checks are optional and explicitly not applicable when no zone is
     // supplied; the workers.dev-only release template does not need them.

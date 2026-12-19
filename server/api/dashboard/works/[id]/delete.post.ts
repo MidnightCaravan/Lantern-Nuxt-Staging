@@ -5,9 +5,11 @@ import {
 } from '../../../../utils/lantern-auth'
 import { resolveMutationTarget } from '../../../../utils/lantern-writes'
 
+const COMIC_PAGE_KEY_PATTERN = /^[1-9][0-9]*\/page-[1-9][0-9]*-[0-9a-f]{16}\.(?:png|jpg|jpeg|webp|gif)$/
+
 function ownedPageKey(value: unknown, prefix: string): string | null {
-  if (typeof value !== 'string') return null
-  return value.startsWith(prefix) ? value : null
+  if (typeof value !== 'string' || !value.startsWith(prefix)) return null
+  return COMIC_PAGE_KEY_PATTERN.test(value.slice(prefix.length)) ? value : null
 }
 
 function ownedMediaKey(value: unknown, prefix: string, filenamePattern: RegExp): string | null {

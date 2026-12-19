@@ -80,6 +80,7 @@ from b1_preflight_cache import (  # noqa: E402
     safe_cache_options,
     safe_entrypoints,
     summarize_binding_statuses,
+    summarize_version_cache,
     summarize_worker_cache,
 )
 from b1_preflight_report_storage import (  # noqa: E402
@@ -196,26 +197,6 @@ def fetch_version_index(worker_encoded):
         complete = False
     return pages, complete, index
 
-def version_summary(version_id, page_state):
-    item = page_state["index"].get(version_id) if isinstance(page_state.get("index"), dict) else None
-    if isinstance(item, dict):
-        version_cache = safe_cache_options(item.get("cache_options"))
-        return {
-            "status": "verified_from_metadata_list",
-            "version_id": item.get("id", version_id),
-            "number": item.get("number"),
-            "created_on": item.get("created_on"),
-            "cache_options": version_cache,
-            "entrypoints": safe_entrypoints(item.get("exports"), version_cache),
-        }
-    return {
-        "status": "UNVERIFIED",
-        "version_id": version_id,
-        "reason": "not present in the retrieved metadata-only version list pages; no version detail or content endpoint was called",
-        "list_complete": bool(page_state.get("complete")),
-        "pages_inspected": page_state.get("pages_inspected", 0),
-    }
-
 report = {
     "schema": "lantern-b1-cloudflare-readonly-preflight/v1",
     "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -299,14 +280,6 @@ for worker_name in worker_names:
         "complete": version_list_complete,
         "pages_inspected": len(version_pages),
     }
-    version_details = [version_summary(version_id, version_page_state) for version_id in dict.fromkeys(version_ids)]
-    if worker_name == "lantern":
-        historic_rollback_id = "93be1fa1-8ac2-49c7-adf3-2682b3be8365"
-        rollback_summary = version_summary(historic_rollback_id, version_page_state)
-        report["checks"]["historic_rollback_version"] = {
-            **rollback_summary,
-            "note": "historical runbook target; existence does not establish current approval",
-        }
     settings_check, settings_result, _ = get(base + "/settings")
     settings_bindings = result_value(settings_result, "bindings", None)
     safe_settings_bindings = [safe_binding(b) for b in settings_bindings if isinstance(b, dict)] if isinstance(settings_bindings, list) else None
@@ -320,6 +293,21 @@ for worker_name in worker_names:
         )
     )
     safe_cache_options_value = safe_cache_options(result_value(settings_result, "cache_options"))
+    version_details = [
+        summarize_version_cache(version_id, version_page_state, safe_cache_options_value)
+        for version_id in dict.fromkeys(version_ids)
+    ]
+    if worker_name == "lantern":
+        historic_rollback_id = "93be1fa1-8ac2-49c7-adf3-2682b3be8365"
+        rollback_summary = summarize_version_cache(
+            historic_rollback_id,
+            version_page_state,
+            safe_cache_options_value,
+        )
+        report["checks"]["historic_rollback_version"] = {
+            **rollback_summary,
+            "note": "historical runbook target; existence does not establish current approval",
+        }
     subdomain_check, subdomain_result, _ = get(base + "/subdomain")
     subdomain = {key: subdomain_result.get(key) for key in ("enabled", "previews_enabled") if isinstance(subdomain_result, dict) and isinstance(subdomain_result.get(key), bool)}
     deployment_items = deployment_summaries

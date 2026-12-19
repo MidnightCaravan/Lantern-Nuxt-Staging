@@ -310,7 +310,7 @@ must be a separate, explicitly approved, minimally-scoped read.
 
 | Gap | Why SQL cannot cover it | Consequence for purge scope |
 |---|---|---|
-| R2 objects with no D1 reference | Only D1 rows are queried | Orphans (failed saves, deleted works, the unreleased draft-delete video change) are invisible here; they need an R2 object listing, which is a separate read |
+| R2 objects with no D1 reference | Only D1 rows are queried | Orphans (failed saves, deleted works, or objects left by older builds) are invisible here; they need an R2 object listing, which is a separate read |
 | Keys embedded in user-authored text (`chapters.content`, `comments.body`, `works.description`, `users.bio`) | Enumerating them means reading user content, which is explicitly out of scope | Any media URL pasted into prose is not in this list |
 | `users.avatar` | Free-text external URL, not an R2 producer; deliberately excluded | A pasted `/media/<key>` value there would be the only reference to a key; Query 2 only classifies the three media columns, so it cannot see avatars. Listing avatar values would return user data and is not proposed |
 | Legacy Flask-era object schemes | The current schema has three key columns, and Query 1 only accepts the current grammar | A legacy value is excluded from Query 1 and reported by Query 2 (`invalid_uploads_key` or `unexpected_path`), so it cannot silently enter the purge scope |

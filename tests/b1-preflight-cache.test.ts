@@ -43,6 +43,30 @@ function summarizeCache(settingsCache: unknown, activeVersions: unknown[]) {
   )
 }
 
+interface VersionSummary {
+  status: string
+  version_id: string
+  cache_options: unknown
+  entrypoints: Array<{
+    entrypoint: string | null
+    effective_enabled: boolean | null
+    source: string
+    status: string
+    override_enabled: boolean | null
+    inherited_enabled: boolean | null
+  }>
+  reason?: string
+  list_complete?: boolean
+  pages_inspected?: number
+}
+
+function summarizeVersion(versionId: string, pageState: unknown, settingsCache: unknown) {
+  return runPython<VersionSummary>(
+    'module.summarize_version_cache(payload["versionId"], payload["pageState"], payload["settings"])',
+    { versionId, pageState, settings: settingsCache },
+  )
+}
+
 function version(versionId: string, metadata: unknown) {
   return { version_id: versionId, percentage: 100, metadata }
 }
@@ -320,6 +344,81 @@ describe('B1 preflight Workers Cache evaluation', () => {
     expect(noActiveVersions.status).toBe('UNVERIFIED')
     expect(noActiveVersions.disabled_verified).toBe(false)
   })
+
+  it('inherits sanitized worker-settings cache metadata in per-version summaries', () => {
+    const pageState = {
+      index: {
+        v1: { id: 'v1', exports: { fetch: {}, assets: {} } },
+        v2: { id: 'v2', cache_options: { enabled: true }, exports: { fetch: {} } },
+      },
+      complete: true,
+      pages_inspected: 1,
+    }
+
+    const inheritedDisabled = summarizeVersion('v1', pageState, { enabled: false })
+    expect(inheritedDisabled.status).toBe('verified_from_metadata_list')
+    expect(inheritedDisabled.cache_options).toBeNull()
+    expect(inheritedDisabled.entrypoints).toEqual([
+      expect.objectContaining({
+        entrypoint: 'fetch',
+        effective_enabled: false,
+        inherited_enabled: false,
+        source: 'worker_settings',
+        status: 'disabled',
+      }),
+      expect.objectContaining({
+        entrypoint: 'assets',
+        effective_enabled: false,
+        inherited_enabled: false,
+        source: 'worker_settings',
+        status: 'disabled',
+      }),
+    ])
+
+    const inheritedEnabled = summarizeVersion('v1', pageState, { enabled: true })
+    expect(inheritedEnabled.entrypoints.every((entry) => entry.effective_enabled === true)).toBe(true)
+    expect(inheritedEnabled.entrypoints.every((entry) => entry.source === 'worker_settings')).toBe(true)
+
+    const versionOverride = summarizeVersion('v2', pageState, { enabled: false })
+    expect(versionOverride.entrypoints[0]).toEqual(expect.objectContaining({
+      effective_enabled: true,
+      inherited_enabled: true,
+      source: 'version_global',
+      status: 'enabled',
+    }))
+  })
+
+  it('keeps malformed per-version or worker-settings cache metadata UNVERIFIED in version summaries', () => {
+    const malformedSettings = summarizeVersion('v1', {
+      index: { v1: { id: 'v1', exports: { fetch: {} } } },
+      complete: true,
+      pages_inspected: 1,
+    }, { enabled: 'false' })
+    expect(malformedSettings.entrypoints[0]).toEqual(expect.objectContaining({
+      effective_enabled: null,
+      source: 'worker_settings_invalid',
+      status: 'UNVERIFIED',
+    }))
+
+    const malformedVersion = summarizeVersion('v1', {
+      index: { v1: { id: 'v1', cache_options: { enabled: 'false' }, exports: { fetch: {} } } },
+      complete: true,
+      pages_inspected: 1,
+    }, { enabled: false })
+    expect(malformedVersion.entrypoints[0]).toEqual(expect.objectContaining({
+      effective_enabled: null,
+      source: 'version_global_invalid',
+      status: 'UNVERIFIED',
+    }))
+  })
+
+  it('keeps versions missing from the metadata-only page index UNVERIFIED', () => {
+    const missing = summarizeVersion('v-missing', { index: {}, complete: false, pages_inspected: 20 }, { enabled: false })
+    expect(missing.status).toBe('UNVERIFIED')
+    expect(missing.reason).toMatch(/not present in the retrieved metadata-only version list pages/)
+    expect(missing.list_complete).toBe(false)
+    expect(missing.pages_inspected).toBe(20)
+  })
 })
 
 describe('B1 preflight binding verification', () => {
@@ -414,6 +513,13 @@ describe('B1 preflight script structure', () => {
     const script = readFileSync(SCRIPT_PATH, 'utf8')
     expect(script).toContain('from b1_preflight_cache import')
     expect(script).toContain('summarize_worker_cache(')
+    expect(script).toContain('summarize_version_cache(')
+    const settingsIndex = script.indexOf('safe_cache_options_value = safe_cache_options(')
+    const versionDetailsIndex = script.indexOf('version_details = [')
+    expect(settingsIndex).toBeGreaterThan(-1)
+    expect(versionDetailsIndex).toBeGreaterThan(settingsIndex)
+    expect(script).toContain('summarize_version_cache(version_id, version_page_state, safe_cache_options_value)')
+    expect(script).toContain('summarize_version_cache(\n            historic_rollback_id,')
     expect(script).toContain('binding_status(')
     expect(script).toContain('summarize_binding_statuses(')
     expect(script).toContain('production_write_flag_status(')

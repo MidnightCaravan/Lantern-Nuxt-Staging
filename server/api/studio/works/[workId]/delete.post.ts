@@ -2,6 +2,13 @@ import { createError, getRouterParam, readBody } from 'h3'
 import { assertSameOriginAndCsrf } from '../../../../utils/lantern-auth'
 import { assertStudioWritable, ownedStudioWork, requireStudioIdentity, studioMutationBucket } from '../../../../utils/lantern-studio'
 
+const COMIC_PAGE_KEY_PATTERN = /^[1-9][0-9]*\/page-[1-9][0-9]*-[0-9a-f]{16}\.(?:png|jpg|jpeg|webp|gif)$/
+
+function ownedPageKey(value: unknown, prefix: string): string | null {
+  if (typeof value !== 'string' || !value.startsWith(prefix)) return null
+  return COMIC_PAGE_KEY_PATTERN.test(value.slice(prefix.length)) ? value : null
+}
+
 function ownedMediaKey(value: unknown, prefix: string, filenamePattern: RegExp): string | null {
   if (typeof value !== 'string') return null
 
@@ -36,7 +43,9 @@ export default defineEventHandler(async (event) => {
   const { db, work } = await ownedStudioWork(event, identity, workId)
   if (work.status !== 'draft') throw createError({ statusCode: 409, statusMessage: 'Only draft works can be deleted from the dashboard.' })
   const pages = await db.prepare(`SELECT comic_pages.image_path FROM comic_pages JOIN comic_episodes ON comic_episodes.id = comic_pages.episode_id WHERE comic_episodes.work_id = ?`).bind(workId).all<any>()
-  const keys = (pages.results ?? []).map((row: any) => String(row.image_path ?? '')).filter((key: string) => key.startsWith(`uploads/comics/${workId}/`))
+  const keys = (pages.results ?? [])
+    .map((row: any) => ownedPageKey(row.image_path, `uploads/comics/${workId}/`))
+    .filter((key: string | null): key is string => key !== null)
   const coverKey = ownedMediaKey(work.cover, `uploads/covers/${workId}/`, /^cover\.(png|jpg|jpeg|webp|gif)$/)
   const videoKey = ownedMediaKey(work.video_path, `uploads/videos/${workId}/`, /^video-[0-9a-f]{24}\.(mp4|webm|mov)$/)
   const cleanup = [...new Set([...keys, ...(coverKey ? [coverKey] : []), ...(videoKey ? [videoKey] : [])])]

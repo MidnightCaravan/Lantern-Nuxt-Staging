@@ -44,7 +44,12 @@ function readProblem(label, result) {
 function configHashProblem(label, configPath, binding) {
   if (!binding) return []
   if (!existsSync(configPath)) return [`${label}: current configuration file is missing`]
-  const current = computeFileHash(configPath)
+  let current
+  try {
+    current = computeFileHash(configPath)
+  } catch (error) {
+    return [`${label}: current configuration file could not be hashed (${error?.message ?? error})`]
+  }
   if (current.sha256 !== binding.sha256 || current.size !== binding.size) {
     return [`${label}: current configuration hash ${current.sha256} does not match recorded hash ${binding.sha256}`]
   }

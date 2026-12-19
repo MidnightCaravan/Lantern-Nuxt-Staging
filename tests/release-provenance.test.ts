@@ -4,6 +4,7 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   computeArtifactHash,
+  computeFileHash,
   computeSourceTreeHash,
   isValidCommitSha,
   manifestsMatch,
@@ -143,6 +144,58 @@ describe('release provenance validation', () => {
     expect(validateManifestShape({ ...left, sourceCommit: TEST_OTHER_COMMIT.slice(0, 7) }).length).toBeGreaterThan(0)
     expect(validateManifestShape({ ...left, artifactDirectory: '.other-output' }).some((item: string) => item.includes('must be .output'))).toBe(true)
     expect(validateManifestShape({ ...left, sourceRef: 'refs/tags/v1' }).some((item: string) => item.includes('sourceRef is not permitted'))).toBe(true)
+  })
+
+  it('refuses to hash symbolic links and non-regular files', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'lantern-hash-regular-test-'))
+    try {
+      const target = path.join(root, 'target.txt')
+      const link = path.join(root, 'link.txt')
+      const directory = path.join(root, 'directory')
+      writeFileSync(target, 'approved content\n')
+      symlinkSync(target, link)
+      mkdirSync(directory)
+
+      expect(() => computeFileHash(link)).toThrow(/symbolic link/)
+      expect(() => computeFileHash(directory)).toThrow(/non-regular file/)
+      expect(computeFileHash(target).size).toBeGreaterThan(0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects symlinked or non-regular production and media Wrangler configs', () => {
+    for (const [configName, label] of [
+      ['wrangler.release.jsonc', 'production config'],
+      ['wrangler.media-release.jsonc', 'media config'],
+    ]) {
+      for (const variant of ['symlink', 'directory'] as const) {
+        const root = mkdtempSync(path.join(tmpdir(), 'lantern-a1-file-type-test-'))
+        const targetRoot = mkdtempSync(path.join(tmpdir(), 'lantern-a1-target-test-'))
+        try {
+          writeApprovedA1Configs(root)
+          const configPath = path.join(root, configName)
+          if (variant === 'symlink') {
+            const targetPath = path.join(targetRoot, configName)
+            writeFileSync(targetPath, readFileSync(configPath))
+            rmSync(configPath)
+            symlinkSync(targetPath, configPath)
+          } else {
+            rmSync(configPath)
+            mkdirSync(configPath)
+          }
+
+          const problems = validateProductionConfig(root)
+          expect(problems.some((item: string) => item.startsWith(`${label}:`))).toBe(true)
+          expect(problems.join('\n')).toMatch(
+            variant === 'symlink' ? /must be a regular file, not a symbolic link/ : /must be a regular file/,
+          )
+        } finally {
+          rmSync(root, { recursive: true, force: true })
+          rmSync(targetRoot, { recursive: true, force: true })
+        }
+      }
+    }
   })
 
   it('parses full-line JSONC comments', () => {

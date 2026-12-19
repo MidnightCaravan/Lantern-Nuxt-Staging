@@ -12,6 +12,7 @@ const SECRET = 'lantern-test-session-secret-at-least-32-chars'
 const CSRF = 'lantern-test-csrf-token-at-least-32-chars'
 const WORK_ID = '10'
 const VIDEO_KEY = `uploads/videos/10/video-${'a'.repeat(24)}.mp4`
+const NESTED_PAGE_KEY = 'uploads/comics/10/20/page-1-d9fd49b3ebd79bea.png'
 
 const draftWork = (overrides: Partial<FakeWork> = {}): FakeWork => ({
   id: Number(WORK_ID),
@@ -157,7 +158,7 @@ describe('studio work ownership', () => {
 
   it('deletes only owner-owned drafts and cleans up their stored media', async () => {
     const bucket = createFakeR2()
-    await bucket.put('uploads/comics/10/page-1.jpg', 'page')
+    await bucket.put(NESTED_PAGE_KEY, 'page')
     await bucket.put('uploads/covers/10/cover.jpg', 'cover')
     await bucket.put(VIDEO_KEY, 'video')
     const staging = createFakeD1({
@@ -167,7 +168,7 @@ describe('studio work ownership', () => {
         status: 'draft', created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z',
       }],
       comicEpisodes: [{ id: 20, work_id: 10 }],
-      comicPages: [{ episode_id: 20, image_path: 'uploads/comics/10/page-1.jpg' }],
+      comicPages: [{ episode_id: 20, image_path: NESTED_PAGE_KEY }],
     })
     const env = envFor(createFakeD1(), staging, bucket)
     const session = await sessionCookie(7, 'staging', env)
@@ -179,11 +180,35 @@ describe('studio work ownership', () => {
     expect(staging.state.comicEpisodes).toHaveLength(0)
     expect(staging.state.chapters).toHaveLength(0)
     expect([...bucket.deleted].sort()).toEqual([
-      'uploads/comics/10/page-1.jpg',
+      NESTED_PAGE_KEY,
       'uploads/covers/10/cover.jpg',
       VIDEO_KEY,
     ])
     expect(bucket.objects.has(VIDEO_KEY)).toBe(false)
+  })
+
+  it('does not clean malformed comic page paths outside the canonical nested layout', async () => {
+    const malformedPages = [
+      'uploads/comics/10/page-1-d9fd49b3ebd79bea.png',
+      'uploads/comics/10/20/nested/page-1-d9fd49b3ebd79bea.png',
+      'uploads/comics/10/../uploads/comics/11/24/page-1-d9fd49b3ebd79bea.png',
+      'uploads/comics/10/20/page-1-d9fd49b3ebd79bea.svg',
+    ]
+    const bucket = createFakeR2()
+    for (const key of malformedPages) await bucket.put(key, 'page')
+    const staging = createFakeD1({
+      works: [draftWork()],
+      comicEpisodes: [{ id: 20, work_id: 10 }],
+      comicPages: malformedPages.map((image_path) => ({ episode_id: 20, image_path })),
+    })
+    const env = envFor(createFakeD1(), staging, bucket)
+    const session = await sessionCookie(7, 'staging', env)
+    const result = await callHandler(deleteWorkHandler, { env, ...requestOptions(session) })
+
+    expect(result.status).toBe(200)
+    expect(bucket.deleted).toEqual([])
+    for (const key of malformedPages) expect(bucket.objects.has(key)).toBe(true)
+    expect(staging.state.comicPages).toHaveLength(0)
   })
 
   it('does not clean a nested cover path that Flask would reject', async () => {
@@ -225,7 +250,7 @@ describe('studio work ownership', () => {
         status: 'draft', created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z',
       }],
       comicEpisodes: [{ id: 20, work_id: 10 }],
-      comicPages: [{ episode_id: 20, image_path: 'uploads/comics/10/page-1.jpg' }],
+      comicPages: [{ episode_id: 20, image_path: NESTED_PAGE_KEY }],
     })
     const env = envFor(createFakeD1(), staging, bucket)
     const session = await sessionCookie(7, 'staging', env)
@@ -253,7 +278,7 @@ describe('studio work ownership', () => {
 describe('dashboard work deletion media cleanup', () => {
   const COVER_KEY = 'uploads/covers/10/cover.jpg'
   const DASHBOARD_VIDEO_KEY = `uploads/videos/10/video-${'b'.repeat(24)}.mp4`
-  const PAGE_KEY = 'uploads/comics/10/page-1.jpg'
+  const PAGE_KEY = NESTED_PAGE_KEY
 
   function dashboardOptions(session: string) {
     return requestOptions(session, { params: { id: WORK_ID } })
@@ -322,6 +347,33 @@ describe('dashboard work deletion media cleanup', () => {
     expect(bucket.deleted).toEqual([])
     expect(bucket.objects.has(nestedCover)).toBe(true)
     expect(bucket.objects.has(malformedVideo)).toBe(true)
+  })
+
+  it('does not clean malformed comic page paths in dashboard draft deletion', async () => {
+    const malformedPages = [
+      'uploads/comics/10/page-1-d9fd49b3ebd79bea.png',
+      'uploads/comics/10/20/nested/page-1-d9fd49b3ebd79bea.png',
+      'uploads/comics/10/20/page-1-d9fd49b3ebd79bea.png%2f..',
+      'uploads/comics/10/20/page-1-d9fd49b3ebd79bea.PNG',
+    ]
+    const bucket = createFakeR2()
+    for (const key of malformedPages) await bucket.put(key, 'page')
+    const staging = createFakeD1({
+      works: [draftWork()],
+      comicEpisodes: [{ id: 20, work_id: 10 }],
+      comicPages: malformedPages.map((image_path) => ({ episode_id: 20, image_path })),
+    })
+    const env = envFor(createFakeD1(), staging, bucket)
+    const session = await sessionCookie(7, 'staging', env)
+    const result = await callHandler(dashboardDeleteWorkHandler, {
+      env,
+      ...dashboardOptions(session),
+    })
+
+    expect(result.status).toBe(200)
+    expect(bucket.deleted).toEqual([])
+    for (const key of malformedPages) expect(bucket.objects.has(key)).toBe(true)
+    expect(staging.state.comicPages).toHaveLength(0)
   })
 
   it('aborts dashboard deletion when video cleanup fails', async () => {

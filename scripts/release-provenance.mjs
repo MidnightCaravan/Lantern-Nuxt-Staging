@@ -125,6 +125,13 @@ function assertPathInsideRoot(root, candidate, label) {
 }
 
 export function computeFileHash(filePath) {
+  const fileStat = lstatSync(filePath)
+  if (fileStat.isSymbolicLink()) {
+    throw new Error(`refusing to hash symbolic link: ${filePath}`)
+  }
+  if (!fileStat.isFile()) {
+    throw new Error(`refusing to hash non-regular file: ${filePath}`)
+  }
   const data = readFileSync(filePath)
   return {
     sha256: `sha256:${createHash('sha256').update(data).digest('hex')}`,
@@ -384,6 +391,22 @@ function cacheOptionProblems(label, config) {
   return problems
 }
 
+function regularConfigFileProblem(configPath, label, displayPath) {
+  try {
+    const fileStat = lstatSync(configPath)
+    if (fileStat.isSymbolicLink()) {
+      return `${label}: ${displayPath} must be a regular file, not a symbolic link`
+    }
+    if (!fileStat.isFile()) {
+      return `${label}: ${displayPath} must be a regular file`
+    }
+    return null
+  } catch (error) {
+    if (error?.code === 'ENOENT') return `${label}: ${displayPath} is missing`
+    return `${label}: could not be inspected (${error?.message ?? error})`
+  }
+}
+
 /**
  * Validates the owner-approved A1 production shape. The Nuxt Worker replaces
  * the existing `lantern` Worker, keeps workers.dev serving the canonical host,
@@ -396,9 +419,8 @@ export function validateProductionConfig(root, options = {}) {
     checkMediaConfig = true,
   } = options
 
-  if (!existsSync(configPath)) {
-    return [`production config: ${RELEASE_CONFIG_PATH} is missing`]
-  }
+  const productionFileProblem = regularConfigFileProblem(configPath, 'production config', RELEASE_CONFIG_PATH)
+  if (productionFileProblem) return [productionFileProblem]
 
   let releaseSource
   let config
@@ -485,8 +507,9 @@ export function validateProductionConfig(root, options = {}) {
   problems.push(...forbiddenIdentifierProblems('production config', releaseSource, config))
 
   if (!checkMediaConfig) return problems
-  if (!existsSync(mediaConfigPath)) {
-    problems.push(`media config: ${MEDIA_RELEASE_CONFIG_PATH} is missing`)
+  const mediaFileProblem = regularConfigFileProblem(mediaConfigPath, 'media config', MEDIA_RELEASE_CONFIG_PATH)
+  if (mediaFileProblem) {
+    problems.push(mediaFileProblem)
     return problems
   }
 
