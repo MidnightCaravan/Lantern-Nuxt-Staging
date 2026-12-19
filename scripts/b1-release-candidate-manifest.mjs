@@ -13,6 +13,7 @@ import {
   computeArtifactHash,
   computeFileHash,
   computeSourceTreeHash,
+  isValidCommitSha,
   manifestsMatch,
   readTrustedJson,
   validateManifestShape,
@@ -28,14 +29,16 @@ export const PHASE_A_SIGNOFF_COMMIT = 'f62b0abada1ee5b3ba1b0397ae9bfead1245e9de'
 
 const runtimePathPatterns = [
   /^app\//,
+  /^public\//,
   /^server\//,
-  /^lantern-media-release\/src\//,
-  /^(?:nuxt\.config\.ts|package\.json|package-lock\.json|wrangler\.release\.jsonc|wrangler\.media-release\.jsonc)$/,
+  /^lantern-media-release\//,
+  /^(?:nuxt\.config\.ts|\.node-version|package\.json|package-lock\.json|wrangler\.release\.jsonc|wrangler\.media-release\.jsonc)$/,
 ]
 
 export function isRuntimeAffectingPath(file) {
   return typeof file === 'string' && runtimePathPatterns.some((pattern) => pattern.test(file))
 }
+
 const deploymentPaths = [
   'wrangler.release.jsonc',
   'wrangler.media-release.jsonc',
@@ -44,8 +47,96 @@ const deploymentPaths = [
   'lantern-media-release/pylock.toml',
 ]
 
+const deploymentPathPatterns = [
+  /^migrations\//,
+  /^(?:scripts\/deploy-guard\.mjs|scripts\/migrate\.mjs|scripts\/migrations-core\.mjs)$/,
+]
+
+export function isDeploymentCriticalPath(file) {
+  return typeof file === 'string'
+    && (deploymentPaths.includes(file) || deploymentPathPatterns.some((pattern) => pattern.test(file)))
+}
+
+export function isReleaseAffectingPath(file) {
+  return isRuntimeAffectingPath(file) || isDeploymentCriticalPath(file)
+}
+
 function git(root, args, options = {}) {
   return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', ...options })
+}
+
+function parseNameStatusZ(raw) {
+  const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw ?? '')
+  if (!text) return []
+  const tokens = text.split('\0')
+  if (tokens.at(-1) === '') tokens.pop()
+  if (tokens.length % 2 !== 0) throw new Error('git diff returned an incomplete name-status record')
+  const changes = []
+  for (let index = 0; index < tokens.length; index += 2) {
+    const status = tokens[index]
+    const relativePath = tokens[index + 1]
+    if (!status || !/^[A-Z][0-9]*$/.test(status) || !relativePath) {
+      throw new Error('git diff returned a malformed name-status record')
+    }
+    changes.push({ status, path: relativePath })
+  }
+  return changes
+}
+
+function inspectSourceHistory(root, applicationSourceCommit, controlCommit) {
+  const result = {
+    sourceCommitExists: false,
+    sourceCommitIsAncestor: false,
+    sourceHistoryInspectionVerified: false,
+    committedChanges: [],
+    sourceHistoryProblems: [],
+  }
+  if (!isValidCommitSha(applicationSourceCommit)) {
+    result.sourceHistoryProblems.push('application source commit must be a full 40-character lowercase hexadecimal Git SHA')
+    return result
+  }
+  if (!isValidCommitSha(controlCommit)) {
+    result.sourceHistoryProblems.push('control commit could not be resolved to a full Git SHA')
+    return result
+  }
+
+  try {
+    execFileSync('git', ['-C', root, 'cat-file', '-e', `${applicationSourceCommit}^{commit}`], { stdio: 'ignore' })
+    result.sourceCommitExists = true
+  } catch (error) {
+    result.sourceHistoryProblems.push(`application source commit ${short(applicationSourceCommit)} does not exist in this repository (${error?.message ?? error})`)
+    return result
+  }
+
+  try {
+    execFileSync(
+      'git',
+      ['-C', root, 'merge-base', '--is-ancestor', applicationSourceCommit, controlCommit],
+      { stdio: 'ignore' },
+    )
+    result.sourceCommitIsAncestor = true
+  } catch (error) {
+    if (error?.status !== 1) {
+      result.sourceHistoryProblems.push(`ancestor comparison failed (${error?.message ?? error})`)
+    }
+    return result
+  }
+
+  try {
+    const raw = execFileSync(
+      'git',
+      [
+        '-C', root, 'diff', '--name-status', '--no-renames', '-z',
+        `${applicationSourceCommit}..${controlCommit}`,
+      ],
+      { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    result.committedChanges = parseNameStatusZ(raw)
+    result.sourceHistoryInspectionVerified = true
+  } catch (error) {
+    result.sourceHistoryProblems.push(`committed changes could not be enumerated (${error?.message ?? error})`)
+  }
+  return result
 }
 
 function sha256(bytes) {
@@ -102,7 +193,7 @@ function parseJsonc(source) {
   return JSON.parse(source.split('\n').filter((line) => !/^\s*\/\//.test(line)).join('\n'))
 }
 
-async function collectArtifactState(root, head) {
+async function collectArtifactState(root, applicationSourceCommit) {
   const relativePath = ARTIFACT_DIRECTORY + '/' + ARTIFACT_MANIFEST_NAME
   let manifest
   try {
@@ -115,7 +206,7 @@ async function collectArtifactState(root, head) {
       sourceCommit: null,
       buildId: null,
       artifactDirectory: null,
-      matchesHead: false,
+      matchesApplicationSourceCommit: false,
       integrityVerified: false,
       integrityProblems: [missing ? 'candidate release manifest is missing' : (error?.message ?? 'unreadable_or_invalid_json')],
       problem: missing ? 'missing' : 'unreadable_or_invalid_json',
@@ -148,9 +239,9 @@ async function collectArtifactState(root, head) {
       addProblem('per-file artifact hashes do not match the release manifest')
     }
 
-    const sourceTreeHash = computeSourceTreeHash(root, head)
+    const sourceTreeHash = computeSourceTreeHash(root, applicationSourceCommit)
     if (manifest.sourceTreeHash !== sourceTreeHash) {
-      addProblem('artifact source-tree hash does not match the current HEAD tree')
+      addProblem(`artifact source-tree hash does not match the application source commit ${short(applicationSourceCommit)} tree`)
     }
 
     const productionConfigHash = computeFileHash(path.join(root, RELEASE_CONFIG_PATH))
@@ -177,7 +268,8 @@ async function collectArtifactState(root, head) {
     sourceCommit: typeof manifest?.sourceCommit === 'string' ? manifest.sourceCommit : null,
     buildId: typeof manifest?.buildId === 'string' ? manifest.buildId : null,
     artifactDirectory: typeof manifest?.artifactDirectory === 'string' ? manifest.artifactDirectory : null,
-    matchesHead: manifest?.sourceCommit === head,
+    matchesApplicationSourceCommit: isValidCommitSha(applicationSourceCommit)
+      && manifest?.sourceCommit === applicationSourceCommit,
     artifactHash: typeof manifest?.artifactHash === 'string' ? manifest.artifactHash : null,
     integrityVerified: integrityProblems.length === 0,
     integrityProblems,
@@ -186,26 +278,37 @@ async function collectArtifactState(root, head) {
 }
 
 /**
- * Derives the candidate assessment from the current tree instead of fixed
- * historical facts. `gates` and `blockers` are evaluated as recorded; the
- * configured `sourceCommit` and the sign-off commit are compared with HEAD so a
- * Phase A approval is never presented as approval of a later candidate.
+ * Derives the candidate assessment from the pinned application source commit
+ * and the current control checkout. The control commit may legitimately add
+ * release records, documentation, tests, or release-control tooling after the
+ * immutable application source. It must not be substituted for that source.
  */
 export function assessReleaseReadiness({
   head,
+  controlCommit: controlCommitInput,
   worktreeFiles,
   releaseState,
   signoff,
   artifact,
   committedChanges,
+  sourceCommitExists: sourceCommitExistsInput,
+  sourceCommitIsAncestor: sourceCommitIsAncestorInput,
+  sourceHistoryInspectionVerified: sourceHistoryInspectionVerifiedInput,
+  sourceHistoryProblems,
 }) {
   const gates = releaseState?.gates && typeof releaseState.gates === 'object' ? releaseState.gates : {}
   const blockers = releaseState?.blockers && typeof releaseState.blockers === 'object' ? releaseState.blockers : {}
-  const configuredSourceCommit = typeof releaseState?.sourceCommit === 'string' ? releaseState.sourceCommit : null
+  const applicationSourceCommit = typeof releaseState?.sourceCommit === 'string' ? releaseState.sourceCommit : null
+  const controlCommit = typeof controlCommitInput === 'string'
+    ? controlCommitInput
+    : (typeof head === 'string' ? head : null)
   const releaseGateProblems = evaluateReleaseGates(releaseState, signoff)
+  const worktreeEntries = Array.isArray(worktreeFiles)
+    ? worktreeFiles.filter((file) => file && typeof file.path === 'string')
+    : null
 
-  const modifiedTrackedCount = worktreeFiles.filter((file) => file.status !== '??').length
-  const untrackedCount = worktreeFiles.filter((file) => file.status === '??').length
+  const modifiedTrackedCount = worktreeEntries?.filter((file) => file.status !== '??').length ?? 0
+  const untrackedCount = worktreeEntries?.filter((file) => file.status === '??').length ?? 0
   const seen = new Set()
   const reasons = []
   const addReason = (reason) => {
@@ -215,46 +318,98 @@ export function assessReleaseReadiness({
     }
   }
 
-  if (worktreeFiles.length) {
+  if (!worktreeEntries) {
+    addReason('working-tree status could not be determined; the worktree is UNVERIFIED')
+  } else if (worktreeEntries.length) {
     addReason(`worktree is not clean: ${modifiedTrackedCount} modified tracked file(s) and ${untrackedCount} untracked file(s)`)
   }
   for (const problem of releaseGateProblems) addReason(problem)
 
-  const signoffCommit = typeof signoff?.commit === 'string' ? signoff.commit : null
-  const signoffPresent = signoff !== null && signoff !== undefined
-  const signoffMatchesConfiguredSourceCommit = Boolean(
-    signoffCommit && configuredSourceCommit && signoffCommit === configuredSourceCommit,
-  )
-  const signoffMatchesHead = Boolean(signoffCommit && signoffCommit === head)
-  const configuredSourceCommitMatchesHead = Boolean(configuredSourceCommit && configuredSourceCommit === head)
+  const applicationSourceCommitIsValid = isValidCommitSha(applicationSourceCommit)
+  const controlCommitIsValid = isValidCommitSha(controlCommit)
+  const sourceCommitExists = applicationSourceCommitIsValid && sourceCommitExistsInput === true
+  const sourceCommitIsAncestor = applicationSourceCommitIsValid
+    && controlCommitIsValid
+    && sourceCommitExists
+    && sourceCommitIsAncestorInput === true
+  const committedChangeList = Array.isArray(committedChanges)
+    && committedChanges.every((change) => change
+      && typeof change.status === 'string'
+      && typeof change.path === 'string'
+      && change.path.length > 0)
+    ? committedChanges
+    : null
+  const sourceHistoryInspectionVerified = applicationSourceCommitIsValid
+    && controlCommitIsValid
+    && sourceCommitExists
+    && sourceCommitIsAncestor
+    && sourceHistoryInspectionVerifiedInput === true
+    && committedChangeList !== null
+  const committedRuntimePaths = committedChangeList
+    ? committedChangeList.map((change) => change.path).filter((file) => isRuntimeAffectingPath(file))
+    : []
+  const committedDeploymentPaths = committedChangeList
+    ? committedChangeList.map((change) => change.path).filter((file) => isDeploymentCriticalPath(file))
+    : []
+  const noRuntimeAffectingChangesSinceSource = sourceHistoryInspectionVerified
+    && committedChangeList.every((change) => !isReleaseAffectingPath(change.path))
 
-  if (!signoffPresent) {
-    addReason(`no release sign-off file exists; a new single-owner sign-off bound to HEAD ${short(head)} is required`)
-  } else if (!signoffMatchesHead) {
-    if (signoffCommit === PHASE_A_SIGNOFF_COMMIT) {
-      addReason(`Phase A sign-off covers ${short(signoffCommit)}, not worktree HEAD ${short(head)}; it does not approve the current candidate`)
-    } else {
-      addReason(`sign-off commit ${short(signoffCommit) ?? 'missing'} does not match worktree HEAD ${short(head)}`)
+  if (!applicationSourceCommitIsValid) {
+    addReason(applicationSourceCommit
+      ? `release gate sourceCommit ${short(applicationSourceCommit)} must be a full 40-character lowercase hexadecimal Git SHA`
+      : 'release gate sourceCommit is missing; the application source identity is UNVERIFIED')
+  } else if (!sourceCommitExists) {
+    addReason(`application source commit ${short(applicationSourceCommit)} does not exist in this repository`)
+  } else if (!controlCommitIsValid) {
+    addReason('control commit could not be resolved to a full 40-character lowercase hexadecimal Git SHA; source history comparison is UNVERIFIED')
+  } else if (!sourceCommitIsAncestor) {
+    addReason(`application source commit ${short(applicationSourceCommit)} is not an ancestor of control commit ${short(controlCommit)}`)
+  }
+  if (applicationSourceCommitIsValid && sourceCommitExists && !sourceHistoryInspectionVerified) {
+    const historyProblems = Array.isArray(sourceHistoryProblems)
+      ? sourceHistoryProblems.filter((problem) => typeof problem === 'string' && problem.length > 0)
+      : []
+    for (const problem of historyProblems) addReason(`application source history: ${problem}`)
+    if (!historyProblems.length) {
+      addReason(`committed changes between application source commit ${short(applicationSourceCommit)} and control commit ${short(controlCommit)} could not be enumerated; source history comparison is UNVERIFIED`)
     }
   }
-  if (!configuredSourceCommitMatchesHead) {
-    addReason(`release gate sourceCommit ${short(configuredSourceCommit) ?? 'missing'} differs from worktree HEAD ${short(head)}`)
+  if (sourceHistoryInspectionVerified && committedRuntimePaths.length) {
+    addReason(`runtime-affecting changes committed after application source commit ${short(applicationSourceCommit)}: ${committedRuntimePaths.join(', ')}; a new application source pin and owner sign-off are required`)
   }
-  if (signoffPresent && configuredSourceCommitMatchesHead && !signoffMatchesConfiguredSourceCommit) {
-    addReason(`sign-off commit ${short(signoffCommit) ?? 'missing'} does not match configured sourceCommit ${short(configuredSourceCommit)}`)
+  if (sourceHistoryInspectionVerified && committedDeploymentPaths.length) {
+    addReason(`deployment-critical changes committed after application source commit ${short(applicationSourceCommit)}: ${committedDeploymentPaths.join(', ')}; a new application source pin and owner sign-off are required`)
+  }
+
+  const signoffCommit = typeof signoff?.commit === 'string' ? signoff.commit : null
+  const signoffPresent = signoff !== null && signoff !== undefined
+  const signoffMatchesApplicationSourceCommit = Boolean(
+    signoffCommit && applicationSourceCommit && signoffCommit === applicationSourceCommit,
+  )
+
+  if (!signoffPresent) {
+    addReason(`no release sign-off file exists; a new single-owner sign-off bound to application source commit ${short(applicationSourceCommit) ?? 'missing'} is required`)
+  } else if (!signoffMatchesApplicationSourceCommit) {
+    if (signoffCommit === PHASE_A_SIGNOFF_COMMIT) {
+      addReason(`Phase A sign-off covers ${short(signoffCommit)}, not application source commit ${short(applicationSourceCommit) ?? 'missing'}; it does not approve the current candidate`)
+    } else {
+      addReason(`sign-off commit ${short(signoffCommit) ?? 'missing'} does not match application source commit ${short(applicationSourceCommit) ?? 'missing'}`)
+    }
   }
 
   const artifactPresent = artifact?.present === true
-  const artifactMatchesHead = artifactPresent && artifact?.sourceCommit === head
+  const artifactMatchesApplicationSourceCommit = artifactPresent
+    && applicationSourceCommitIsValid
+    && artifact?.sourceCommit === applicationSourceCommit
   const artifactIntegrityProblems = Array.isArray(artifact?.integrityProblems) ? artifact.integrityProblems : null
   const artifactIntegrityVerified = artifactPresent
     && artifact?.integrityVerified === true
     && artifactIntegrityProblems !== null
     && artifactIntegrityProblems.length === 0
   if (!artifactPresent) {
-    addReason(`candidate release artifact ${artifact?.path ?? '.output/release-manifest.json'} is missing for HEAD ${short(head)}`)
-  } else if (!artifactMatchesHead) {
-    addReason(`candidate release artifact was built from ${short(artifact.sourceCommit) ?? 'an unknown commit'}, not worktree HEAD ${short(head)}`)
+    addReason(`candidate release artifact ${artifact?.path ?? '.output/release-manifest.json'} is missing for application source commit ${short(applicationSourceCommit) ?? 'missing'}`)
+  } else if (!artifactMatchesApplicationSourceCommit) {
+    addReason(`candidate release artifact was built from ${short(artifact.sourceCommit) ?? 'an unknown commit'}, not application source commit ${short(applicationSourceCommit) ?? 'missing'}`)
   }
   for (const problem of artifactIntegrityProblems ?? []) {
     addReason(`candidate release artifact integrity: ${problem}`)
@@ -264,27 +419,51 @@ export function assessReleaseReadiness({
   }
 
   const conditions = {
-    worktreeClean: worktreeFiles.length === 0,
+    worktreeClean: worktreeEntries !== null && worktreeEntries.length === 0,
     releaseGateValidationPassing: releaseGateProblems.length === 0,
     allGatesPassing: REQUIRED_GATES.every((id) => gates?.[id]?.pass === true),
     allBlockersClosed: REQUIRED_BLOCKERS.every((id) => blockers?.[id]?.closed === true),
     b1Closed: blockers?.B1?.closed === true,
     g1Passing: gates?.G1?.pass === true,
-    configuredSourceCommitMatchesHead,
+    applicationSourceCommitIsValid,
+    controlCommitIsValid,
+    sourceCommitExists,
+    sourceCommitIsAncestor,
+    sourceHistoryInspectionVerified,
+    noRuntimeAffectingChangesSinceSource,
     signoffPresent,
-    signoffMatchesConfiguredSourceCommit,
-    signoffMatchesHead,
+    signoffMatchesApplicationSourceCommit,
     candidateArtifactPresent: artifactPresent,
-    candidateArtifactMatchesHead: artifactMatchesHead,
+    candidateArtifactMatchesApplicationSourceCommit: artifactMatchesApplicationSourceCommit,
     candidateArtifactIntegrityVerified: artifactIntegrityVerified,
   }
   const ready = Object.values(conditions).every(Boolean)
-  const signoffApprovesHead = releaseGateProblems.length === 0 && signoffMatchesHead
-  const newCandidateApprovalRequired = !(signoffApprovesHead && configuredSourceCommitMatchesHead)
+  const signoffApprovesApplicationSource = releaseGateProblems.length === 0 && signoffMatchesApplicationSourceCommit
+  const sourceHistoryIsApproved = applicationSourceCommitIsValid
+    && sourceCommitExists
+    && sourceCommitIsAncestor
+    && sourceHistoryInspectionVerified
+    && noRuntimeAffectingChangesSinceSource
+  const newCandidateApprovalRequired = !(signoffApprovesApplicationSource && sourceHistoryIsApproved)
+
+  let nextRequiredAction = null
+  if (newCandidateApprovalRequired) {
+    if (!applicationSourceCommitIsValid || !sourceCommitExists) {
+      nextRequiredAction = 'Correct docs/release-gates.json#sourceCommit to a full existing application source commit and record a fresh single-owner sign-off pinned to that commit before release.'
+    } else if (!sourceCommitIsAncestor || !sourceHistoryInspectionVerified) {
+      nextRequiredAction = `Verify the application source history against control commit ${controlCommit ?? 'commit'} and record a fresh single-owner sign-off pinned to the full application source commit ${applicationSourceCommit} before release.`
+    } else if (!noRuntimeAffectingChangesSinceSource) {
+      nextRequiredAction = 'Pin a new full application source commit containing the approved runtime or deployment changes and record a fresh single-owner sign-off bound to that commit before release.'
+    } else {
+      nextRequiredAction = `Record a fresh single-owner sign-off pinned to the full application source commit ${applicationSourceCommit} before release.`
+    }
+  }
 
   return {
     status: ready ? 'ready' : 'blocked',
-    exactDeployableIdentity: ready ? head : null,
+    applicationSourceCommit,
+    controlCommit,
+    exactDeployableIdentity: ready ? applicationSourceCommit : null,
     conditions,
     releaseGateProblems,
     phaseASignoff: {
@@ -292,23 +471,23 @@ export function assessReleaseReadiness({
       recordedCommit: signoffCommit,
       recordedDate: signoff?.roles?.applicationOwner?.date ?? null,
       approvedForPhaseACandidate: signoffCommit === PHASE_A_SIGNOFF_COMMIT,
-      approvedForCurrentHead: signoffApprovesHead,
-      note: signoffApprovesHead
-        ? 'The recorded sign-off commit matches the current worktree HEAD.'
-        : 'A Phase A sign-off, or any sign-off bound to a different commit, does not approve the current candidate.',
+      approvedForApplicationSourceCommit: signoffApprovesApplicationSource,
+      approvedForApplicationCandidate: signoffApprovesApplicationSource,
+      note: signoffApprovesApplicationSource
+        ? `The recorded sign-off commit matches the approved application source commit ${short(applicationSourceCommit)}; later clean control commits do not invalidate that approval.`
+        : 'A Phase A sign-off, or any sign-off bound to a different application source commit, does not approve the current application candidate.',
     },
     newCandidateApprovalRequired,
-    nextRequiredAction: newCandidateApprovalRequired
-      ? `Record a fresh single-owner sign-off pinned to the full current HEAD ${head ?? 'commit'} before release.`
-      : null,
+    nextRequiredAction,
     reasons,
     sourceChangesToReconcile: {
-      runtimeAffectingCommittedPaths: committedChanges.map((change) => change.path).filter((file) => isRuntimeAffectingPath(file)),
-      runtimeAffectingLocalPaths: worktreeFiles.map((file) => file.path).filter((file) => isRuntimeAffectingPath(file)),
-      deploymentCriticalCommittedPaths: committedChanges.map((change) => change.path).filter((file) => deploymentPaths.includes(file)),
-      deploymentCriticalLocalPaths: worktreeFiles.map((file) => file.path).filter((file) => deploymentPaths.includes(file)),
-      allOtherCommittedDiffPathsAreRecordedAbove: true,
-      localTestsDocsAndConfigurationAreRecordedByStatusAndSha256: true,
+      runtimeAffectingCommittedPaths: committedRuntimePaths,
+      runtimeAffectingLocalPaths: worktreeEntries?.map((file) => file.path).filter((file) => isRuntimeAffectingPath(file)) ?? [],
+      deploymentCriticalCommittedPaths: committedDeploymentPaths,
+      deploymentCriticalLocalPaths: worktreeEntries?.map((file) => file.path).filter((file) => isDeploymentCriticalPath(file)) ?? [],
+      committedChangesInspected: sourceHistoryInspectionVerified,
+      allOtherCommittedDiffPathsAreRecordedAbove: sourceHistoryInspectionVerified,
+      localTestsDocsAndConfigurationAreRecordedByStatusAndSha256: worktreeEntries !== null,
     },
   }
 }
@@ -384,32 +563,13 @@ export async function buildManifest(root, options = {}) {
     'media release config',
   ))
 
-  const head = git(root, ['rev-parse', 'HEAD']).trim()
+  const controlCommit = git(root, ['rev-parse', 'HEAD']).trim()
   const branch = git(root, ['branch', '--show-current']).trim() || null
   const releaseState = readTrustedJsonIfPresent(root, 'docs/release-gates.json', 'release state') ?? {}
   const signoff = readTrustedJsonIfPresent(root, 'docs/release-signoff.json', 'release sign-off')
-  const configuredSourceCommit = typeof releaseState.sourceCommit === 'string' ? releaseState.sourceCommit : null
-
-  let sourceCommitIsAncestor = false
-  if (configuredSourceCommit) {
-    try {
-      execFileSync('git', ['-C', root, 'merge-base', '--is-ancestor', configuredSourceCommit, head], { stdio: 'ignore' })
-      sourceCommitIsAncestor = true
-    } catch {}
-  }
-
-  let committed = []
-  if (configuredSourceCommit) {
-    try {
-      committed = git(root, ['diff', '--name-status', `${configuredSourceCommit}..${head}`], {
-        stdio: ['ignore', 'pipe', 'ignore'],
-      })
-        .trim().split('\n').filter(Boolean).map((line) => {
-          const tab = line.indexOf('\t')
-          return { status: line.slice(0, tab), path: line.slice(tab + 1) }
-        })
-    } catch {}
-  }
+  const applicationSourceCommit = typeof releaseState.sourceCommit === 'string' ? releaseState.sourceCommit : null
+  const sourceHistory = inspectSourceHistory(root, applicationSourceCommit, controlCommit)
+  const committed = sourceHistory.committedChanges
 
   const statusRaw = execFileSync('git', ['-C', root, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], { encoding: 'buffer' })
   const statusEntries = statusRaw.toString('utf8').split('\0').filter(Boolean)
@@ -449,17 +609,24 @@ export async function buildManifest(root, options = {}) {
 
   const rootWrangler = await readJsonIfPresent(path.join(root, 'wrangler.json'))
   const gateCheckSource = await readTextIfPresent(path.join(root, 'scripts/release-gate.mjs'))
-  const artifact = await collectArtifactState(root, head)
+  const artifact = await collectArtifactState(root, applicationSourceCommit)
   const localRuntimeChanges = worktreeFiles.filter((file) => isRuntimeAffectingPath(file.path)).map((file) => file.path)
+  const localDeploymentChanges = worktreeFiles.filter((file) => isDeploymentCriticalPath(file.path)).map((file) => file.path)
 
   const manifest = {
     schema: 'lantern-b1-release-candidate-manifest/v1',
     generatedAtUtc: new Date().toISOString(),
     worktree: path.basename(root),
-    head: { commit: head, shortCommit: short(head), branch, detached: branch === null },
+    applicationSourceCommit,
+    controlCommit,
+    head: { commit: controlCommit, shortCommit: short(controlCommit), branch, detached: branch === null },
     releaseGate: {
-      configuredSourceCommit,
-      sourceCommitIsAncestor,
+      applicationSourceCommit,
+      controlCommit,
+      sourceCommitExists: sourceHistory.sourceCommitExists,
+      sourceCommitIsAncestor: sourceHistory.sourceCommitIsAncestor,
+      sourceHistoryInspectionVerified: sourceHistory.sourceHistoryInspectionVerified,
+      sourceHistoryProblems: sourceHistory.sourceHistoryProblems,
       effectiveCommitBehavior: gateCheckSource?.includes('rev-parse')
         ? 'release:check evaluates the pinned docs/release-gates.json and sign-off without substituting the current HEAD'
         : 'release-gate behavior could not be inspected; verify docs/release-gates.json sourceCommit directly',
@@ -469,7 +636,8 @@ export async function buildManifest(root, options = {}) {
       b1: { closed: releaseState.blockers?.B1?.closed ?? null },
       g1: { pass: releaseState.gates?.G1?.pass ?? null },
     },
-    committedChangesSinceConfiguredSource: {
+    committedChangesSinceApplicationSource: {
+      historyInspectionVerified: sourceHistory.sourceHistoryInspectionVerified,
       count: committed.length,
       files: committed,
     },
@@ -549,17 +717,25 @@ export async function buildManifest(root, options = {}) {
       },
     },
     releaseReadinessAssessment: assessReleaseReadiness({
-      head,
+      controlCommit,
+      head: controlCommit,
       worktreeFiles,
       releaseState,
       signoff,
       artifact,
       committedChanges: committed,
+      sourceCommitExists: sourceHistory.sourceCommitExists,
+      sourceCommitIsAncestor: sourceHistory.sourceCommitIsAncestor,
+      sourceHistoryInspectionVerified: sourceHistory.sourceHistoryInspectionVerified,
+      sourceHistoryProblems: sourceHistory.sourceHistoryProblems,
     }),
   }
 
   if (localRuntimeChanges.length !== manifest.releaseReadinessAssessment.sourceChangesToReconcile.runtimeAffectingLocalPaths.length) {
     throw new Error('release readiness assessment did not record every local runtime change')
+  }
+  if (localDeploymentChanges.length !== manifest.releaseReadinessAssessment.sourceChangesToReconcile.deploymentCriticalLocalPaths.length) {
+    throw new Error('release readiness assessment did not record every local deployment-critical change')
   }
 
   return manifest

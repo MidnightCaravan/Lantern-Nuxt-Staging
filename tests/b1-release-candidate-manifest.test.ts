@@ -1,13 +1,17 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   PHASE_A_SIGNOFF_COMMIT,
   assessReleaseReadiness,
+  isDeploymentCriticalPath,
+  isReleaseAffectingPath,
   isRuntimeAffectingPath,
   buildManifest,
   writeManifest,
 } from '../scripts/b1-release-candidate-manifest.mjs'
+import { buildRelease } from '../scripts/release-build.mjs'
 import {
   APPROVED_A1_MEDIA_CONFIG,
   APPROVED_A1_RELEASE_CONFIG,
@@ -45,24 +49,53 @@ function commitReleaseControls(
   git(repo.root, ['commit', '-q', '-m', 'record release controls'])
 }
 
+function createCandidateArtifact(root: string, sourceCommit: string) {
+  mkdirSync(path.join(root, '.output', 'public'), { recursive: true })
+  mkdirSync(path.join(root, '.output', 'server'), { recursive: true })
+  writeFileSync(path.join(root, '.output', 'public', 'index.txt'), 'approved artifact\n')
+  writeFileSync(path.join(root, '.output', 'server', 'index.mjs'), 'export default {}\n')
+  const manifest = createReleaseManifest(root, sourceCommit)
+  writeFileSync(
+    path.join(root, '.output', 'release-manifest.json'),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+  )
+  return manifest
+}
+
+function createReadyControlRepo() {
+  const repo = createManifestRepo()
+  const sourceCommit = repo.sourceCommit
+  createCandidateArtifact(repo.root, sourceCommit)
+  commitReleaseControls(repo, { sourceCommit })
+  const controlCommit = git(repo.root, ['rev-parse', 'HEAD'])
+  return { repo, sourceCommit, controlCommit }
+}
+
+const BASE_SOURCE_COMMIT = '1111111111111111111111111111111111111111'
+const BASE_CONTROL_COMMIT = '2222222222222222222222222222222222222222'
+
 const baseAssessmentInput = {
-  head: '1111111111111111111111111111111111111111',
+  head: BASE_CONTROL_COMMIT,
+  controlCommit: BASE_CONTROL_COMMIT,
   worktreeFiles: [],
   releaseState: {
     approvalModel: 'single-owner',
-    sourceCommit: '1111111111111111111111111111111111111111',
+    sourceCommit: BASE_SOURCE_COMMIT,
     gates: Object.fromEntries(['G0', 'G1', 'G2', 'G3'].map((id) => [id, { title: id, pass: true, evidence: 'fixture release evidence' }])),
     blockers: Object.fromEntries(['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'].map((id) => [id, { title: id, closed: true, evidence: 'fixture release evidence' }])),
   },
-  signoff: createSingleOwnerSignoff('1111111111111111111111111111111111111111'),
+  signoff: createSingleOwnerSignoff(BASE_SOURCE_COMMIT),
   artifact: {
     path: '.output/release-manifest.json',
     present: true,
-    sourceCommit: '1111111111111111111111111111111111111111',
+    sourceCommit: BASE_SOURCE_COMMIT,
     integrityVerified: true,
     integrityProblems: [],
   },
   committedChanges: [],
+  sourceCommitExists: true,
+  sourceCommitIsAncestor: true,
+  sourceHistoryInspectionVerified: true,
 }
 
 describe('B1 release candidate manifest assessment', () => {
@@ -82,44 +115,83 @@ describe('B1 release candidate manifest assessment', () => {
     for (const file of runtimeFiles) expect(isRuntimeAffectingPath(file), file).toBe(true)
     expect(isRuntimeAffectingPath('docs/MEDIA_PRIVACY_AND_CACHE_INVALIDATION.md')).toBe(false)
     expect(isRuntimeAffectingPath('tests/media-serving.test.ts')).toBe(false)
+    expect(isRuntimeAffectingPath('public/css/lantern.css')).toBe(true)
+    expect(isRuntimeAffectingPath('lantern-media-release/wrangler.jsonc')).toBe(true)
+    expect(isRuntimeAffectingPath('lantern-media-release/pyproject.toml')).toBe(true)
+    expect(isDeploymentCriticalPath('wrangler.release.jsonc')).toBe(true)
+    expect(isDeploymentCriticalPath('wrangler.media-release.jsonc')).toBe(true)
+    expect(isDeploymentCriticalPath('lantern-media-release/wrangler.jsonc')).toBe(true)
+    expect(isDeploymentCriticalPath('lantern-media-release/pyproject.toml')).toBe(true)
+    expect(isDeploymentCriticalPath('lantern-media-release/pylock.toml')).toBe(true)
+    expect(isDeploymentCriticalPath('migrations/0004_video_upload.sql')).toBe(true)
+    expect(isReleaseAffectingPath('scripts/release-build.mjs')).toBe(false)
+    expect(isReleaseAffectingPath('docs/release-gates.json')).toBe(false)
+    expect(isReleaseAffectingPath('tests/release-build.test.ts')).toBe(false)
   })
-  it('does not report a clean reconciled branch as dirty or as having open B1/G1, but still requires new candidate approval', async () => {
-    const repo = createManifestRepo()
-    commitReleaseControls(repo, { sourceCommit: PHASE_A_SIGNOFF_COMMIT })
+
+  it('accepts a clean control commit that records release gates and sign-off for an earlier application source commit', async () => {
+    const { repo, sourceCommit, controlCommit } = createReadyControlRepo()
+    // Add allowed control-only records to the same later control history.
+    writeFileSync(path.join(repo.root, 'docs', 'control-only.md'), 'control documentation\n')
+    mkdirSync(path.join(repo.root, 'tests'), { recursive: true })
+    writeFileSync(path.join(repo.root, 'tests', 'control-only.test.ts'), 'export {}\n')
+    mkdirSync(path.join(repo.root, 'scripts'), { recursive: true })
+    writeFileSync(path.join(repo.root, 'scripts', 'release-control-only.mjs'), 'export {}\n')
+    git(repo.root, ['add', '-A'])
+    git(repo.root, ['commit', '-q', '-m', 'document control-only changes'])
+    const latestControlCommit = git(repo.root, ['rev-parse', 'HEAD'])
+    expect(latestControlCommit).not.toBe(sourceCommit)
 
     const manifest = await buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
     const assessment = manifest.releaseReadinessAssessment
-    const reasons = assessment.reasons.join('\n')
+
+    expect(manifest.applicationSourceCommit).toBe(sourceCommit)
+    expect(manifest.controlCommit).toBe(latestControlCommit)
+    expect(manifest.head.commit).toBe(latestControlCommit)
+    expect(manifest.releaseGate.applicationSourceCommit).toBe(sourceCommit)
+    expect(manifest.releaseGate.controlCommit).toBe(latestControlCommit)
+    expect(manifest.releaseGate.sourceCommitExists).toBe(true)
+    expect(manifest.releaseGate.sourceCommitIsAncestor).toBe(true)
+    expect(manifest.releaseGate.sourceHistoryInspectionVerified).toBe(true)
+    expect(manifest.committedChangesSinceApplicationSource.historyInspectionVerified).toBe(true)
+    expect(manifest.committedChangesSinceApplicationSource.files.map((file) => file.path).sort()).toEqual([
+      'docs/control-only.md',
+      'docs/release-gates.json',
+      'docs/release-signoff.json',
+      'scripts/release-control-only.mjs',
+      'tests/control-only.test.ts',
+    ])
+    expect(manifest.candidateArtifact.sourceCommit).toBe(sourceCommit)
+    expect(manifest.candidateArtifact.matchesApplicationSourceCommit).toBe(true)
+    expect(manifest.candidateArtifact.integrityVerified).toBe(true)
+
+    expect(assessment.status).toBe('ready')
+    expect(assessment.applicationSourceCommit).toBe(sourceCommit)
+    expect(assessment.controlCommit).toBe(latestControlCommit)
+    expect(assessment.exactDeployableIdentity).toBe(sourceCommit)
+    expect(assessment.exactDeployableIdentity).not.toBe(latestControlCommit)
+    expect(assessment.conditions.sourceCommitIsAncestor).toBe(true)
+    expect(assessment.conditions.sourceHistoryInspectionVerified).toBe(true)
+    expect(assessment.conditions.noRuntimeAffectingChangesSinceSource).toBe(true)
+    expect(assessment.conditions.signoffMatchesApplicationSourceCommit).toBe(true)
+    expect(assessment.conditions.candidateArtifactMatchesApplicationSourceCommit).toBe(true)
+    expect(assessment.conditions.candidateArtifactIntegrityVerified).toBe(true)
+    expect(assessment.conditions.worktreeClean).toBe(true)
+    expect(assessment.newCandidateApprovalRequired).toBe(false)
+    expect(assessment.phaseASignoff.approvedForApplicationSourceCommit).toBe(true)
+    expect(assessment.phaseASignoff.approvedForApplicationCandidate).toBe(true)
+    expect(assessment.phaseASignoff).not.toHaveProperty('approvedForCurrentHead')
+    expect(assessment.reasons).toEqual([])
+    expect(assessment.nextRequiredAction).toBeNull()
 
     expect(manifest.workingTree.clean).toBe(true)
     expect(manifest.workingTree.modifiedTrackedCount).toBe(0)
     expect(manifest.workingTree.untrackedCount).toBe(0)
-    expect(assessment.conditions.worktreeClean).toBe(true)
-    expect(assessment.conditions.b1Closed).toBe(true)
-    expect(assessment.conditions.g1Passing).toBe(true)
-    expect(assessment.conditions.allGatesPassing).toBe(true)
-
-    expect(reasons).not.toMatch(/worktree is not clean/i)
-    expect(reasons).not.toMatch(/\bB1\b/)
-    expect(reasons).not.toMatch(/\bG1\b/)
-    expect(reasons).not.toMatch(/modified tracked|untracked/i)
-
-    expect(assessment.status).toBe('blocked')
-    expect(assessment.exactDeployableIdentity).toBeNull()
-    expect(assessment.phaseASignoff.recordedCommit).toBe(PHASE_A_SIGNOFF_COMMIT)
-    expect(assessment.phaseASignoff.approvedForPhaseACandidate).toBe(true)
-    expect(assessment.phaseASignoff.approvedForCurrentHead).toBe(false)
-    expect(assessment.newCandidateApprovalRequired).toBe(true)
-    expect(assessment.nextRequiredAction).toContain(manifest.head.commit)
-    expect(reasons).toMatch(/Phase A sign-off/)
-    expect(reasons).toMatch(/does not approve the current candidate/)
-    expect(assessment.nextRequiredAction).toMatch(/fresh single-owner sign-off/i)
-    expect(reasons).toMatch(/candidate release artifact .* is missing/i)
-
     expect(manifest.priorOwnerWorktreeInventoryAtB1FollowupStart.historical).toBe(true)
     expect(manifest.priorOwnerWorktreeInventoryAtB1FollowupStart.supersededBy).toBe('workingTree')
     expect(JSON.stringify(manifest)).not.toContain('962cd95')
     expect(JSON.stringify(manifest)).not.toContain('6c63746')
+    expect(controlCommit).not.toBe(sourceCommit)
   })
 
   it('restricts manifest output to .cache and refuses to overwrite an existing file', async () => {
@@ -276,11 +348,14 @@ describe('B1 release candidate manifest assessment', () => {
     expect(assessment.newCandidateApprovalRequired).toBe(true)
   })
 
-  it('becomes ready only when HEAD, gates, sign-off, clean worktree, and candidate artifact all agree', () => {
+  it('becomes ready only when the approved application source, gates, sign-off, clean worktree, and candidate artifact all agree', () => {
     const ready = assessReleaseReadiness(baseAssessmentInput)
 
     expect(ready.status).toBe('ready')
-    expect(ready.exactDeployableIdentity).toBe(baseAssessmentInput.head)
+    expect(ready.applicationSourceCommit).toBe(BASE_SOURCE_COMMIT)
+    expect(ready.controlCommit).toBe(BASE_CONTROL_COMMIT)
+    expect(ready.exactDeployableIdentity).toBe(BASE_SOURCE_COMMIT)
+    expect(ready.exactDeployableIdentity).not.toBe(BASE_CONTROL_COMMIT)
     expect(ready.newCandidateApprovalRequired).toBe(false)
     expect(ready.reasons).toEqual([])
 
@@ -307,22 +382,14 @@ describe('B1 release candidate manifest assessment', () => {
 
   it('verifies candidate artifact hashes before reporting artifact integrity as valid', async () => {
     const repo = createManifestRepo()
-    commitReleaseControls(repo, { sourceCommit: PHASE_A_SIGNOFF_COMMIT })
-    mkdirSync(path.join(repo.root, '.output', 'public'), { recursive: true })
-    mkdirSync(path.join(repo.root, '.output', 'server'), { recursive: true })
-    writeFileSync(path.join(repo.root, '.output', 'public', 'index.txt'), 'approved artifact\n')
-    writeFileSync(path.join(repo.root, '.output', 'server', 'index.mjs'), 'export default {}\n')
-
-    const head = git(repo.root, ['rev-parse', 'HEAD'])
-    const artifactManifest = createReleaseManifest(repo.root, head)
-    writeFileSync(
-      path.join(repo.root, '.output', 'release-manifest.json'),
-      `${JSON.stringify(artifactManifest, null, 2)}\n`,
-    )
+    const sourceCommit = repo.sourceCommit
+    commitReleaseControls(repo, { sourceCommit })
+    createCandidateArtifact(repo.root, sourceCommit)
 
     const verified = await buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
     expect(verified.candidateArtifact.integrityVerified).toBe(true)
     expect(verified.candidateArtifact.integrityProblems).toEqual([])
+    expect(verified.candidateArtifact.sourceCommit).toBe(sourceCommit)
     expect(verified.releaseReadinessAssessment.conditions.candidateArtifactIntegrityVerified).toBe(true)
 
     writeFileSync(path.join(repo.root, '.output', 'public', 'index.txt'), 'tampered artifact\n')
@@ -335,13 +402,13 @@ describe('B1 release candidate manifest assessment', () => {
 
   it('blocks when the release config violates approved rules even if its manifest hash matches', async () => {
     const repo = createManifestRepo()
-    commitReleaseControls(repo, { sourceCommit: PHASE_A_SIGNOFF_COMMIT })
+    const sourceCommit = repo.sourceCommit
+    commitReleaseControls(repo, { sourceCommit })
     mkdirSync(path.join(repo.root, '.output', 'public'), { recursive: true })
     mkdirSync(path.join(repo.root, '.output', 'server'), { recursive: true })
     writeFileSync(path.join(repo.root, '.output', 'public', 'index.txt'), 'approved artifact\n')
     writeFileSync(path.join(repo.root, '.output', 'server', 'index.mjs'), 'export default {}\n')
 
-    const head = git(repo.root, ['rev-parse', 'HEAD'])
     writeJson(path.join(repo.root, 'wrangler.release.jsonc'), {
       ...APPROVED_A1_RELEASE_CONFIG,
       vars: {
@@ -349,7 +416,7 @@ describe('B1 release candidate manifest assessment', () => {
         LANTERN_ENABLE_PRODUCTION_WRITES: 'true',
       },
     })
-    const artifactManifest = createReleaseManifest(repo.root, head)
+    const artifactManifest = createReleaseManifest(repo.root, sourceCommit)
     writeFileSync(
       path.join(repo.root, '.output', 'release-manifest.json'),
       `${JSON.stringify(artifactManifest, null, 2)}\n`,
@@ -365,18 +432,18 @@ describe('B1 release candidate manifest assessment', () => {
 
   it('blocks when the media config violates approved rules even if its manifest hash matches', async () => {
     const repo = createManifestRepo()
-    commitReleaseControls(repo, { sourceCommit: PHASE_A_SIGNOFF_COMMIT })
+    const sourceCommit = repo.sourceCommit
+    commitReleaseControls(repo, { sourceCommit })
     mkdirSync(path.join(repo.root, '.output', 'public'), { recursive: true })
     mkdirSync(path.join(repo.root, '.output', 'server'), { recursive: true })
     writeFileSync(path.join(repo.root, '.output', 'public', 'index.txt'), 'approved artifact\n')
     writeFileSync(path.join(repo.root, '.output', 'server', 'index.mjs'), 'export default {}\n')
 
-    const head = git(repo.root, ['rev-parse', 'HEAD'])
     writeJson(path.join(repo.root, 'wrangler.media-release.jsonc'), {
       ...APPROVED_A1_MEDIA_CONFIG,
       workers_dev: true,
     })
-    const artifactManifest = createReleaseManifest(repo.root, head)
+    const artifactManifest = createReleaseManifest(repo.root, sourceCommit)
     writeFileSync(
       path.join(repo.root, '.output', 'release-manifest.json'),
       `${JSON.stringify(artifactManifest, null, 2)}\n`,
@@ -472,19 +539,271 @@ describe('B1 release candidate manifest assessment', () => {
     }
   })
 
-  it('keeps a Phase A sign-off distinct from approval of a newer candidate', () => {
+  it('blocks and reports exact paths when a runtime-affecting change is committed after the pinned source', async () => {
+    const repo = createManifestRepo()
+    const sourceCommit = repo.sourceCommit
+    createCandidateArtifact(repo.root, sourceCommit)
+    const runtimeFiles = [
+      'server/api/auth/runtime-change.post.ts',
+      'app/pages/runtime-change.vue',
+      'lantern-media-release/src/media_worker.py',
+    ]
+    for (const file of runtimeFiles) {
+      const absolute = path.join(repo.root, file)
+      mkdirSync(path.dirname(absolute), { recursive: true })
+      writeFileSync(absolute, 'export default {}\n')
+    }
+    commitReleaseControls(repo, { sourceCommit })
+
+    const manifest = await buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+    const assessment = manifest.releaseReadinessAssessment
+    const reasons = assessment.reasons.join('\n')
+
+    expect(manifest.releaseGate.sourceCommitIsAncestor).toBe(true)
+    expect(manifest.releaseGate.sourceHistoryInspectionVerified).toBe(true)
+    expect(assessment.conditions.sourceCommitIsAncestor).toBe(true)
+    expect(assessment.conditions.sourceHistoryInspectionVerified).toBe(true)
+    expect(assessment.conditions.noRuntimeAffectingChangesSinceSource).toBe(false)
+    expect(assessment.status).toBe('blocked')
+    expect(assessment.exactDeployableIdentity).toBeNull()
+    expect(assessment.newCandidateApprovalRequired).toBe(true)
+    expect(assessment.sourceChangesToReconcile.runtimeAffectingCommittedPaths)
+      .toEqual(expect.arrayContaining(runtimeFiles))
+    expect(reasons).toMatch(/runtime-affecting changes committed after application source commit/)
+    for (const file of runtimeFiles) expect(reasons).toContain(file)
+  })
+
+  it('blocks deployment configuration changes committed after the pinned source', async () => {
+    const cases: Array<{ file: string; mutate: (root: string) => void }> = [
+      {
+        file: 'wrangler.release.jsonc',
+        mutate: (root) => {
+          const config = JSON.parse(readFileSync(path.join(root, 'wrangler.release.jsonc'), 'utf8'))
+          writeJson(path.join(root, 'wrangler.release.jsonc'), {
+            ...config,
+            compatibility_date: '2026-11-14',
+          })
+        },
+      },
+      {
+        file: 'wrangler.media-release.jsonc',
+        mutate: (root) => {
+          const config = JSON.parse(readFileSync(path.join(root, 'wrangler.media-release.jsonc'), 'utf8'))
+          writeJson(path.join(root, 'wrangler.media-release.jsonc'), {
+            ...config,
+            compatibility_date: '2026-11-14',
+          })
+        },
+      },
+      {
+        file: 'lantern-media-release/wrangler.jsonc',
+        mutate: (root) => {
+          mkdirSync(path.join(root, 'lantern-media-release'), { recursive: true })
+          writeFileSync(path.join(root, 'lantern-media-release', 'wrangler.jsonc'), '{ "name": "lantern-media" }\n')
+        },
+      },
+    ]
+
+    for (const { file, mutate } of cases) {
+      const repo = createManifestRepo()
+      const sourceCommit = repo.sourceCommit
+      createCandidateArtifact(repo.root, sourceCommit)
+      mutate(repo.root)
+      commitReleaseControls(repo, { sourceCommit })
+
+      const manifest = await buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+      const assessment = manifest.releaseReadinessAssessment
+      const reasons = assessment.reasons.join('\n')
+
+      expect(assessment.conditions.noRuntimeAffectingChangesSinceSource, file).toBe(false)
+      expect(assessment.status, file).toBe('blocked')
+      expect(assessment.exactDeployableIdentity, file).toBeNull()
+      expect(assessment.newCandidateApprovalRequired, file).toBe(true)
+      expect(assessment.sourceChangesToReconcile.deploymentCriticalCommittedPaths, file).toContain(file)
+      expect(reasons, file).toMatch(/deployment-critical changes committed after application source commit/)
+      expect(reasons, file).toContain(file)
+    }
+  })
+
+  it('keeps a stale Phase A sign-off from approving a newer pinned application source', () => {
+    const newerSource = '3333333333333333333333333333333333333333'
+    const newerControl = '4444444444444444444444444444444444444444'
     const phaseA = assessReleaseReadiness({
       ...baseAssessmentInput,
-      head: '2222222222222222222222222222222222222222',
-      releaseState: { ...baseAssessmentInput.releaseState, sourceCommit: PHASE_A_SIGNOFF_COMMIT },
+      head: newerControl,
+      controlCommit: newerControl,
+      releaseState: { ...baseAssessmentInput.releaseState, sourceCommit: newerSource },
       signoff: { commit: PHASE_A_SIGNOFF_COMMIT, roles: { applicationOwner: { date: '2026-11-27' } } },
-      artifact: { ...baseAssessmentInput.artifact, sourceCommit: '2222222222222222222222222222222222222222' },
+      artifact: { ...baseAssessmentInput.artifact, sourceCommit: newerSource },
     })
 
     expect(phaseA.status).toBe('blocked')
+    expect(phaseA.exactDeployableIdentity).toBeNull()
+    expect(phaseA.conditions.signoffMatchesApplicationSourceCommit).toBe(false)
     expect(phaseA.phaseASignoff.approvedForPhaseACandidate).toBe(true)
-    expect(phaseA.phaseASignoff.approvedForCurrentHead).toBe(false)
+    expect(phaseA.phaseASignoff.approvedForApplicationSourceCommit).toBe(false)
+    expect(phaseA.phaseASignoff.approvedForApplicationCandidate).toBe(false)
     expect(phaseA.newCandidateApprovalRequired).toBe(true)
-    expect(phaseA.reasons.join('\n')).toMatch(/Phase A sign-off covers f62b0ab, not worktree HEAD 2222222/)
+    expect(phaseA.nextRequiredAction).toContain(newerSource)
+    expect(phaseA.reasons.join('\n'))
+      .toMatch(/Phase A sign-off covers f62b0ab, not application source commit 3333333/)
+    expect(phaseA.reasons.join('\n')).toMatch(/does not approve the current candidate/i)
+  })
+
+  it('blocks a candidate artifact built from the control commit instead of the pinned application source', async () => {
+    const { repo, sourceCommit, controlCommit } = createReadyControlRepo()
+    const controlArtifactManifest = createReleaseManifest(repo.root, controlCommit)
+    writeFileSync(
+      path.join(repo.root, '.output', 'release-manifest.json'),
+      `${JSON.stringify(controlArtifactManifest, null, 2)}\n`,
+    )
+
+    const manifest = await buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+    const assessment = manifest.releaseReadinessAssessment
+    const reasons = assessment.reasons.join('\n')
+
+    expect(manifest.candidateArtifact.sourceCommit).toBe(controlCommit)
+    expect(assessment.conditions.candidateArtifactMatchesApplicationSourceCommit).toBe(false)
+    expect(assessment.conditions.candidateArtifactIntegrityVerified).toBe(false)
+    expect(assessment.status).toBe('blocked')
+    expect(assessment.exactDeployableIdentity).toBeNull()
+    expect(reasons).toMatch(
+      new RegExp(`candidate release artifact was built from ${controlCommit.slice(0, 7)}, not application source commit ${sourceCommit.slice(0, 7)}`),
+    )
+    expect(reasons).toMatch(/source-tree hash does not match the application source commit/)
+  })
+
+  it('blocks invalid, missing, and non-ancestor application source commits', async () => {
+    const invalidRepo = createManifestRepo()
+    commitReleaseControls(invalidRepo, { sourceCommit: 'not-a-full-sha' })
+    const invalid = await buildManifest(invalidRepo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+    expect(invalid.releaseReadinessAssessment.status).toBe('blocked')
+    expect(invalid.releaseReadinessAssessment.conditions.applicationSourceCommitIsValid).toBe(false)
+    expect(invalid.releaseReadinessAssessment.conditions.sourceCommitIsAncestor).toBe(false)
+    expect(invalid.releaseReadinessAssessment.conditions.sourceHistoryInspectionVerified).toBe(false)
+    expect(invalid.releaseReadinessAssessment.reasons.join('\n')).toMatch(/full 40-character lowercase hexadecimal Git SHA/)
+
+    const missingRepo = createManifestRepo()
+    const missingSource = 'a'.repeat(40)
+    commitReleaseControls(missingRepo, { sourceCommit: missingSource })
+    const missing = await buildManifest(missingRepo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+    expect(missing.releaseReadinessAssessment.status).toBe('blocked')
+    expect(missing.releaseReadinessAssessment.applicationSourceCommit).toBe(missingSource)
+    expect(missing.releaseReadinessAssessment.conditions.sourceCommitExists).toBe(false)
+    expect(missing.releaseReadinessAssessment.conditions.sourceCommitIsAncestor).toBe(false)
+    expect(missing.releaseReadinessAssessment.conditions.sourceHistoryInspectionVerified).toBe(false)
+    expect(missing.releaseReadinessAssessment.reasons.join('\n')).toMatch(/does not exist in this repository/)
+
+    const nonAncestorRepo = createManifestRepo()
+    git(nonAncestorRepo.root, ['checkout', '-q', '-b', 'side', nonAncestorRepo.sourceCommit])
+    writeFileSync(path.join(nonAncestorRepo.root, 'side.txt'), 'side branch\n')
+    git(nonAncestorRepo.root, ['add', 'side.txt'])
+    git(nonAncestorRepo.root, ['commit', '-q', '-m', 'side source'])
+    const sideSource = git(nonAncestorRepo.root, ['rev-parse', 'HEAD'])
+    git(nonAncestorRepo.root, ['checkout', '-q', 'main'])
+    commitReleaseControls(nonAncestorRepo, { sourceCommit: sideSource })
+
+    const nonAncestor = await buildManifest(nonAncestorRepo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+    expect(nonAncestor.releaseReadinessAssessment.status).toBe('blocked')
+    expect(nonAncestor.releaseReadinessAssessment.applicationSourceCommit).toBe(sideSource)
+    expect(nonAncestor.releaseReadinessAssessment.conditions.sourceCommitExists).toBe(true)
+    expect(nonAncestor.releaseReadinessAssessment.conditions.sourceCommitIsAncestor).toBe(false)
+    expect(nonAncestor.releaseReadinessAssessment.conditions.sourceHistoryInspectionVerified).toBe(false)
+    expect(nonAncestor.releaseReadinessAssessment.newCandidateApprovalRequired).toBe(true)
+    expect(nonAncestor.releaseReadinessAssessment.reasons.join('\n'))
+      .toMatch(/is not an ancestor of control commit/)
+  })
+
+  it('fails closed when source history inspection fails or committed changes are malformed', () => {
+    const cases = [
+      {
+        ...baseAssessmentInput,
+        sourceHistoryInspectionVerified: false,
+      },
+      {
+        ...baseAssessmentInput,
+        committedChanges: 'malformed' as any,
+      },
+      {
+        ...baseAssessmentInput,
+        sourceHistoryInspectionVerified: false,
+        sourceHistoryProblems: ['git diff failed'],
+        committedChanges: [],
+      },
+    ]
+
+    for (const input of cases) {
+      const assessment = assessReleaseReadiness(input)
+      const reasons = assessment.reasons.join('\n')
+      expect(assessment.status).toBe('blocked')
+      expect(assessment.exactDeployableIdentity).toBeNull()
+      expect(assessment.conditions.sourceHistoryInspectionVerified).toBe(false)
+      expect(assessment.conditions.noRuntimeAffectingChangesSinceSource).toBe(false)
+      expect(assessment.newCandidateApprovalRequired).toBe(true)
+      expect(assessment.sourceChangesToReconcile.committedChangesInspected).toBe(false)
+      expect(reasons).toMatch(/application source history|UNVERIFIED/)
+    }
+  })
+
+  it('blocks a dirty worktree even when source, gates, sign-off, and artifact otherwise agree', async () => {
+    const { repo } = createReadyControlRepo()
+    writeFileSync(path.join(repo.root, 'untracked-local.txt'), 'dirty\n')
+
+    const manifest = await buildManifest(repo.root, { outputArg: '.cache/b1-release-candidate-manifest.json' })
+    const assessment = manifest.releaseReadinessAssessment
+
+    expect(assessment.status).toBe('blocked')
+    expect(assessment.exactDeployableIdentity).toBeNull()
+    expect(assessment.conditions.worktreeClean).toBe(false)
+    expect(assessment.conditions.sourceCommitIsAncestor).toBe(true)
+    expect(assessment.conditions.noRuntimeAffectingChangesSinceSource).toBe(true)
+    expect(assessment.reasons.join('\n'))
+      .toMatch(/worktree is not clean: 0 modified tracked file\(s\) and 1 untracked file\(s\)/)
+  })
+
+  it('keeps application source provenance distinct from control workflow provenance in release builds', async () => {
+    const repo = createManifestRepo()
+    const sourceCommit = repo.sourceCommit
+    writeFileSync(path.join(repo.root, 'docs', 'control-only.md'), 'control commit\n')
+    git(repo.root, ['add', 'docs/control-only.md'])
+    git(repo.root, ['commit', '-q', '-m', 'control-only commit'])
+    const controlCommit = git(repo.root, ['rev-parse', 'HEAD'])
+    expect(controlCommit).not.toBe(sourceCommit)
+
+    const runCommand = async (command: string, args: string[], options: { cwd?: string } = {}) => {
+      if (command === 'git') {
+        return execFileSync('git', args, {
+          cwd: options.cwd ?? repo.root,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+      }
+      if (command === 'npm') {
+        if (args[0] === '--version') return '10.0.0\n'
+        if (args.join(' ') === 'run verify') {
+          const cwd = options.cwd ?? repo.root
+          mkdirSync(path.join(cwd, '.output', 'public'), { recursive: true })
+          writeFileSync(path.join(cwd, '.output', 'public', 'index.txt'), 'built from approved source\n')
+          return ''
+        }
+        if (args.join(' ') === 'ci') return ''
+      }
+      throw new Error(`unexpected command ${command} ${args.join(' ')}`)
+    }
+
+    const result = await buildRelease({
+      root: repo.root,
+      state: { sourceCommit },
+      controlShaOverride: controlCommit,
+      eventSha: controlCommit,
+      runCommand,
+    })
+
+    expect(result.manifest.sourceCommit).toBe(sourceCommit)
+    expect(result.manifest.provenance.applicationSourceSha).toBe(sourceCommit)
+    expect(result.manifest.provenance.workflowControlSha).toBe(controlCommit)
+    expect(result.manifest.provenance.workflowEventSha).toBe(controlCommit)
+    expect(result.manifest.provenance.applicationSourceSha)
+      .not.toBe(result.manifest.provenance.workflowControlSha)
   })
 })
