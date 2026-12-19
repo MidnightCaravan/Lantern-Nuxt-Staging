@@ -27,6 +27,25 @@ spec = importlib.util.spec_from_file_location("b1_preflight_http", ${JSON.string
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
+redirect_handler_calls = []
+
+def _instrument_redirect_handlers():
+    def wrap(name, original):
+        def probe(self, req, fp, code, msg, headers):
+            redirect_handler_calls.append(name)
+            return original(self, req, fp, code, msg, headers)
+        return probe
+
+    for status in (301, 302, 303, 307, 308):
+        name = f"http_error_{status}"
+        setattr(
+            module._NoRedirectHandler,
+            name,
+            wrap(name, getattr(module._NoRedirectHandler, name)),
+        )
+
+_instrument_redirect_handlers()
+
 class LocalResponse:
     def __init__(self, status, headers, body, url):
         self.status = status
@@ -179,13 +198,13 @@ print(json.dumps({
   })
 
   it.each([
-    [301, 'redirect_rejected'],
-    [302, 'redirect_rejected'],
-    [303, 'redirect_rejected'],
-    [307, 'redirect_rejected'],
-    [308, 'redirect_rejected'],
-    [304, 'unexpected_3xx'],
-  ] as const)('rejects %s responses without following to a second origin', async (status, expectedError) => {
+    [301, 'redirect_rejected', 'http_error_301'],
+    [302, 'redirect_rejected', 'http_error_302'],
+    [303, 'redirect_rejected', 'http_error_303'],
+    [307, 'redirect_rejected', 'http_error_307'],
+    [308, 'redirect_rejected', 'http_error_308'],
+    [304, 'unexpected_3xx', null],
+  ] as const)('rejects %s responses without following to a second origin', async (status, expectedError, expectedHandler) => {
     await withServer((_req, res) => jsonSuccess(res), async (redirectPort, redirectRequests) => {
       await withServer((req, res) => {
         if (status === 304) {
@@ -211,12 +230,15 @@ print(json.dumps({
     "result": result,
     "info": info,
     "transport_requests": transport.requests,
+    "redirect_handler_calls": redirect_handler_calls,
 }))
 `, [String(port), SETTINGS_PATH])
 
         expect(output.check).toEqual({ http_status: status, ok: false, error: expectedError })
+        expect(output.redirect_handler_calls).toEqual(expectedHandler ? [expectedHandler] : [])
         expect(output.result).toBeNull()
         expect(output.info).toBeNull()
+        expect(output.transport_requests).toHaveLength(1)
         expect(firstRequests).toHaveLength(1)
         expect(firstRequests[0].headers.authorization).toBe(`Bearer ${TOKEN}`)
         expect(redirectRequests).toEqual([])
