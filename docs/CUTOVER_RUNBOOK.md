@@ -252,3 +252,74 @@ authorize a new Worker deployment, rollback, secret change, D1 migration, R2
 mutation, route/domain/DNS change, traffic change, or any other production
 operation. Those actions remain separately gated by explicit owner
 authorization.
+
+
+## 15. December 20, 2026 — updated candidate and production review
+
+### Approved application candidate
+
+- Application source commit: `0456fec6a63ae8d1d0b4571561641ed51ca1de42`.
+- Owner G3 sign-off is recorded on 2026-12-20 for this exact source commit.
+- Release artifact build: `lantern-2026-12-20T02-47-49-805Z-0456fec6a63a-530bbd7e-520b-47af-977d-d72b855b5eee`.
+- Release artifact SHA-256: `sha256:f7217589f2c191a01591ec8f297d2c2439a788eaccb7649eb635d40e1263d1c5`.
+- Local release preflight passed and `npm run release:check` reported READY.
+- Control commit when this review was recorded: `2214242d27d9f535d538dfac63c0efdcbd4d7abe`.
+- These checks did not upload a Worker version, deploy, or change traffic.
+
+### Production state — read-only report
+
+Cloudflare metadata report: `.cache/b1-cloudflare-preflight/report-20261220T030409Z.json`, generated `2026-12-20T03:03:45.528694+00:00`.
+
+- `lantern`: deployment `053ded69-4ea0-478b-9f0f-aec14e091876`; version `de1a66c6-d26f-46af-988f-ecb6ba3c520d`; 100% traffic.
+- `lantern-media`: deployment `179c3f11-c97b-4ab0-bfa0-007225156ac9`; version `0b49a4af-8ad8-447d-b29b-2358ebe2e3af`; 100% traffic.
+- `LANTERN_MEDIA_ORIGIN` binding: `confirmed_in_worker_settings`.
+- Production D1 binding: `verified`.
+- Both production R2 bindings: `verified`.
+- Production write flag: `absent_from_worker_settings_metadata`.
+- Session secret name presence: `present_in_worker_settings_metadata`. No secret value was requested.
+- Historic rollback version: `verified_from_metadata_list`. Its presence does not authorize rollback.
+- R2 public-access API check: `UNVERIFIED` because Cloudflare returned HTTP 403 / error 10000. No R2 objects were accessed.
+
+The `lantern-media` Dashboard Overview observed on 2026-12-20 showed
+“No URLs enabled”, zero custom domains, and `workers.dev` disabled. The
+R2 Development URL disabled / no custom domain observation remains
+owner-supplied Dashboard evidence; the latest API check was inconclusive.
+
+### Workers Cache evidence and limitations
+
+- The `lantern` built-in Metrics dashboard was inspected for the last 24
+  hours. The owner-observed bottom of the dashboard showed no Cache section.
+- The `lantern-media` Metrics screenshot captured the top of the dashboard;
+  its bottom section was not captured.
+- The latest metadata API report returned null `cache_options` for both
+  active versions and the historic rollback version. This remains
+  API-unverified.
+- Historical deployed templates are documented as having no `cache` block.
+  Cloudflare's current configuration documentation says removing the
+  `cache` block disables Workers Cache. The new candidate release configs
+  explicitly set `cache.enabled` to false.
+- This evidence supports Workers Cache being disabled on the old deployments,
+  but the API did not independently confirm that state. Do not claim that a
+  purge was performed.
+- The candidate's `no-store` headers cannot recall copies already stored in
+  browsers or downstream clients under the old one-year public cache header.
+
+### Media inventory and residual risk
+
+The reviewed 2026-12-13 read-only Production D1 inventory recorded 1,570
+canonical referenced keys, all public at inventory time, zero private-only
+keys, and zero invalid references. It did not inventory unreferenced R2
+objects, embedded media URLs, or external/browser copies.
+
+No cache purge, new D1 query, R2 object read, deployment, rollback, secret
+change, or production write was performed during this December 20 review.
+Previously downloaded client copies cannot be remotely recalled. This residual
+risk must be recorded in the production activation decision.
+
+### Current disposition
+
+The release candidate is gate-ready. Production still serves the existing
+active versions above. The media privacy gate has not been activated.
+The December 20 G3 sign-off does not itself authorize upload, deployment,
+traffic activation, cache purge, rollback, or production data changes.
+A separate explicit production-window authorization is still required.
