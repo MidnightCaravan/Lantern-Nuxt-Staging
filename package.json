@@ -30,7 +30,17 @@
     "@types/node": "^26.6.6",
     "nitro-cloudflare-dev": "^0.2.2",
     "nitropack": "^2.13.6",
-    "vitest": "^3.2.7",
-    "wrangler": "^4.162.0"
+    "vitest": "^4.1.12",
+    "wrangler": "^4.176.0"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.2",
+    "node-forge": "^1.4.5",
+    "terser": "^5.51.4"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261216.1": true,
+    "fsevents@2.3.3": true
   }
 }

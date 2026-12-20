@@ -34,11 +34,29 @@ function setup(oldVideo = true) {
   return { staging, production, bucket, env }
 }
 
+type StatementWrapper = {
+  matches: (sql: string) => boolean
+  wrap: (statement: any) => any
+}
+
+const statementWrappers = new WeakMap<FakeD1, StatementWrapper[]>()
+
 function wrapStatement(db: FakeD1, matches: (sql: string) => boolean, wrap: (statement: any) => any) {
+  const existing = statementWrappers.get(db)
+  if (existing) {
+    existing.push({ matches, wrap })
+    return
+  }
+
+  const wrappers: StatementWrapper[] = [{ matches, wrap }]
+  statementWrappers.set(db, wrappers)
   const prepare = db.prepare.bind(db)
+
   vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
     const statement = prepare(sql)
-    return matches(sql) ? wrap(statement) : statement
+    return wrappers
+      .filter((entry) => entry.matches(sql))
+      .reduce((current, entry) => entry.wrap(current), statement)
   })
 }
 
