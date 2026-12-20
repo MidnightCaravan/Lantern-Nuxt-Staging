@@ -61,7 +61,7 @@ const NOW = '2026-01-01T00:00:00.000Z'
 const FUTURE = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
 const VIDEO_KEY = `uploads/videos/${VIDEO_WORK_ID}/video-0123456789abcdef01234567.mp4`
 const PAGE_KEY = `uploads/comics/${COMIC_WORK_ID}/${EPISODE_ID}/page-1.png`
-const OLD_COVER_KEY = `uploads/covers/${WORK_ID}/old.png`
+const OLD_COVER_KEY = `uploads/covers/${WORK_ID}/cover.png`
 
 type Category = 'creator' | 'account'
 type Signal = 'db' | 'r2' | 'either' | 'none'

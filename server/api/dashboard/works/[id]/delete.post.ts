@@ -5,12 +5,14 @@ import {
 } from '../../../../utils/lantern-auth'
 import { resolveMutationTarget } from '../../../../utils/lantern-writes'
 
+const COMIC_PAGE_KEY_PATTERN = /^[1-9][0-9]*\/page-[1-9][0-9]*-[0-9a-f]{16}\.(?:png|jpg|jpeg|webp|gif)$/
+
 function ownedPageKey(value: unknown, prefix: string): string | null {
-  if (typeof value !== 'string') return null
-  return value.startsWith(prefix) ? value : null
+  if (typeof value !== 'string' || !value.startsWith(prefix)) return null
+  return COMIC_PAGE_KEY_PATTERN.test(value.slice(prefix.length)) ? value : null
 }
 
-function ownedCoverKey(value: unknown, prefix: string): string | null {
+function ownedMediaKey(value: unknown, prefix: string, filenamePattern: RegExp): string | null {
   if (typeof value !== 'string') return null
 
   const candidate = value.startsWith('/media/')
@@ -25,7 +27,8 @@ function ownedCoverKey(value: unknown, prefix: string): string | null {
     filename.includes('/') ||
     filename.includes('\\') ||
     filename === '.' ||
-    filename === '..'
+    filename === '..' ||
+    !filenamePattern.test(filename)
   ) {
     return null
   }
@@ -52,7 +55,7 @@ export default defineEventHandler(async (event) => {
   }
 
   const work = await db.prepare(`
-    SELECT id, title, cover, status
+    SELECT id, title, cover, video_path, status
     FROM works
     WHERE id = ? AND creator_id = ?
     LIMIT 1
@@ -72,6 +75,7 @@ export default defineEventHandler(async (event) => {
 
   const pagePrefix = `uploads/comics/${workId}/`
   const coverPrefix = `uploads/covers/${workId}/`
+  const videoPrefix = `uploads/videos/${workId}/`
   const keys = new Set<string>()
 
   for (const page of pagesResult.results ?? []) {
@@ -79,8 +83,10 @@ export default defineEventHandler(async (event) => {
     if (key) keys.add(key)
   }
 
-  const coverKey = ownedCoverKey(work.cover, coverPrefix)
+  const coverKey = ownedMediaKey(work.cover, coverPrefix, /^cover\.(png|jpg|jpeg|webp|gif)$/)
+  const videoKey = ownedMediaKey(work.video_path, videoPrefix, /^video-[0-9a-f]{24}\.(mp4|webm|mov)$/)
   if (coverKey) keys.add(coverKey)
+  if (videoKey) keys.add(videoKey)
 
   if (keys.size > 0) {
     try {

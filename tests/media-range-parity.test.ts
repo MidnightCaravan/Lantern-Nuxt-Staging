@@ -42,7 +42,8 @@ function localEnv() {
 function forwardedEnv() {
   const bucket = createFakeR2()
   const origin = createFlaskMediaOrigin(bucket)
-  return { bucket, origin, env: { ...testEnv(createFakeD1(), createFakeD1(), createFakeR2(), bucket), LANTERN_MEDIA_ORIGIN: origin } }
+  const db = createFakeD1({ works: [work()] })
+  return { bucket, origin, env: { ...testEnv(db, createFakeD1(), createFakeR2(), bucket), LANTERN_MEDIA_ORIGIN: origin } }
 }
 
 // callHandler always adds an `origin` header, so the Flask range length is

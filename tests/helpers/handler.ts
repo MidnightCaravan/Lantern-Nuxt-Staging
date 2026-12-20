@@ -8,6 +8,10 @@ export type RequestOptions = {
   headers?: Record<string, string>
   params?: Record<string, string>
   rawBody?: string | Uint8Array
+  /** Simulate Cloudflare's event.context.cloudflare.context.waitUntil. */
+  waitUntil?: (promise: Promise<unknown>) => void
+  /** Simulate Nitro's event.context.waitUntil fallback. */
+  contextWaitUntil?: (promise: Promise<unknown>) => void
 }
 
 export function cookieValue(setCookie: string | null, name: string): string | null {
@@ -19,7 +23,11 @@ export function cookieValue(setCookie: string | null, name: string): string | nu
 export async function callHandler(handler: any, options: RequestOptions) {
   const app = createApp()
   app.use('/api/test', defineEventHandler(async (event) => {
-    event.context.cloudflare = { env: options.env }
+    event.context.cloudflare = {
+      env: options.env,
+      ...(options.waitUntil ? { context: { waitUntil: options.waitUntil } } : {}),
+    }
+    if (options.contextWaitUntil) event.context.waitUntil = options.contextWaitUntil
     event.context.params = options.params ?? {}
     return handler(event)
   }))

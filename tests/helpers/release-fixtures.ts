@@ -24,6 +24,9 @@ export const APPROVED_A1_RELEASE_CONFIG = {
   name: 'lantern',
   workers_dev: true,
   preview_urls: false,
+  cache: {
+    enabled: false,
+  },
   main: './.output/server/index.mjs',
   compatibility_date: '2026-11-13',
   assets: {
@@ -68,6 +71,9 @@ export const APPROVED_A1_MEDIA_CONFIG = {
   compatibility_flags: ['python_workers'],
   workers_dev: false,
   preview_urls: false,
+  cache: {
+    enabled: false,
+  },
   r2_buckets: [
     {
       binding: 'lantern_media',

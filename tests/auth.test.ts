@@ -9,6 +9,7 @@ import registerHandler from '../server/api/auth/register.post'
 import {
   createLanternPasswordHash,
   createLanternSession,
+  FLASK_SESSION_MAX_AGE_SECONDS,
   verifyLanternPasswordHash,
 } from '../server/utils/lantern-auth'
 import { callHandler, cookieValue } from './helpers/handler'
@@ -51,6 +52,64 @@ beforeAll(async () => {
 })
 
 describe('auth utility parity', () => {
+
+  it('enforces Flask’s 31-day signer age while keeping the browser cookie session-only', async () => {
+    const staging = createFakeD1({ users: [baseUser()] })
+    const env = envFor(createFakeD1(), staging)
+    const issuedAt = new Date('2026-01-01T00:00:00.000Z')
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(issuedAt)
+      const issued = await callHandler(
+        (event: any) => createLanternSession(event, 1, 'staging'),
+        { env },
+      )
+      const session = cookieValue(issued.headers.get('set-cookie'), 'lantern_nuxt_session')
+      expect(session).toBeTruthy()
+      expect(issued.headers.get('set-cookie')).not.toMatch(/Max-Age=|Expires=/)
+
+      vi.setSystemTime(new Date(issuedAt.getTime() + FLASK_SESSION_MAX_AGE_SECONDS * 1000))
+      const atBoundary = await callHandler(meHandler, {
+        env,
+        headers: { cookie: `lantern_nuxt_session=${session}` },
+      })
+      expect(atBoundary.status).toBe(200)
+
+      vi.setSystemTime(new Date(issuedAt.getTime() + (FLASK_SESSION_MAX_AGE_SECONDS + 1) * 1000))
+      const expired = await callHandler(meHandler, {
+        env,
+        headers: { cookie: `lantern_nuxt_session=${session}` },
+      })
+      expect(expired.status).toBe(200)
+      expect(expired.json).toMatchObject({ user: null })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('rejects a correctly signed session with a future issued-at timestamp', async () => {
+    const staging = createFakeD1({ users: [baseUser()] })
+    const env = envFor(createFakeD1(), staging)
+    const now = new Date('2026-01-01T00:00:00.000Z')
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date(now.getTime() + 60_000))
+      const issued = await callHandler(
+        (event: any) => createLanternSession(event, 1, 'staging'),
+        { env },
+      )
+      const session = cookieValue(issued.headers.get('set-cookie'), 'lantern_nuxt_session')
+      vi.setSystemTime(now)
+      const result = await callHandler(meHandler, {
+        env,
+        headers: { cookie: `lantern_nuxt_session=${session}` },
+      })
+      expect(result.status).toBe(200)
+      expect(result.json).toMatchObject({ user: null })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
   it('round-trips PBKDF2 hashes and rejects legacy scrypt hashes', async () => {
     expect(await verifyLanternPasswordHash(validHash, 'correct horse battery staple')).toBe(true)
     expect(await verifyLanternPasswordHash(validHash, 'wrong password')).toBe(false)
@@ -178,7 +237,7 @@ describe('POST /api/auth/login', () => {
       body,
     })
     expect(blocked.status).toBe(409)
-    expect(blocked.json.statusMessage).toBe('Production accounts are read-only in this Nuxt staging build.')
+    expect(blocked.json.statusMessage).toBe('Production sign-in is disabled in this Nuxt staging build.')
     expect(production.state.rateLimits).toEqual([])
     expect(staging.state.rateLimits).toEqual([])
 

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { buildRelease } from '../scripts/release-build.mjs'
@@ -167,6 +167,76 @@ describe('clean detached release build', () => {
       })).rejects.toThrow(/does not match approved sourceCommit/)
     } finally {
       repo.cleanup()
+    }
+  })
+
+  it('refuses to build from symlinked or non-regular production and media configs', async () => {
+    for (const [configName, label] of [
+      ['wrangler.release.jsonc', 'production config'],
+      ['wrangler.media-release.jsonc', 'media config'],
+    ]) {
+      for (const variant of ['symlink', 'directory'] as const) {
+        const repo = createTempGitRepo()
+        const { runner } = realRunner(repo.root)
+        try {
+          const configPath = path.join(repo.root, configName)
+          if (variant === 'symlink') {
+            const targetPath = path.join(repo.root, 'docs', `approved-${configName}`)
+            writeFileSync(targetPath, readFileSync(configPath))
+            rmSync(configPath)
+            symlinkSync(targetPath, configPath)
+          } else {
+            rmSync(configPath)
+            mkdirSync(configPath)
+          }
+
+          const expected = new RegExp(
+            variant === 'symlink'
+              ? `${label}: ${configName} must be a regular file, not a symbolic link`
+              : `${label}: ${configName} must be a regular file`,
+          )
+          await expect(buildRelease({
+            root: repo.root,
+            state: { sourceCommit: repo.sourceCommit },
+            runCommand: runner,
+          })).rejects.toThrow(expected)
+          expect(existsSync(path.join(repo.root, '.output'))).toBe(false)
+        } finally {
+          repo.cleanup()
+        }
+      }
+    }
+  })
+
+  it('refuses to read release state from symlinked or non-regular files', async () => {
+    for (const variant of ['symlink', 'directory'] as const) {
+      const repo = createTempGitRepo()
+      const { runner } = realRunner(repo.root)
+
+      try {
+        const statePath = path.join(repo.root, 'docs', 'release-gates.json')
+        if (variant === 'symlink') {
+          const targetPath = path.join(repo.root, 'docs', 'state-target.json')
+          writeFileSync(targetPath, JSON.stringify({ sourceCommit: repo.sourceCommit }))
+          symlinkSync(targetPath, statePath)
+        } else {
+          mkdirSync(statePath)
+        }
+
+        await expect(buildRelease({
+          root: repo.root,
+          runCommand: runner,
+        })).rejects.toThrow(
+          new RegExp(
+            variant === 'symlink'
+              ? 'release state: must be a regular file, not a symbolic link'
+              : 'release state: must be a regular file',
+          ),
+        )
+        expect(existsSync(path.join(repo.root, '.output'))).toBe(false)
+      } finally {
+        repo.cleanup()
+      }
     }
   })
 

@@ -3,6 +3,7 @@
 **Historical status (2026-11-24 preparation snapshot):** NOT READY. Preparation only.
 **Approved architecture:** same-name A1 with a Flask media Worker.
 **Current status pointer (2026-11-27):** Phase A Nuxt production activation and single-owner G3 approval are recorded for the pinned candidate; production write enablement remains disabled. See the final approval addendum below.
+**Production deployment note (2026-12-13):** this is a 2026-11-24/25 snapshot and is superseded as a description of production. Production `lantern` serves Nuxt version 53 (`de1a66c6-d26f-46af-988f-ecb6ba3c520d`) at 100% in deployment `053ded69-4ea0-478b-9f0f-aec14e091876`, recorded as built from `f62b0ab`; the owner confirmed a Nuxt homepage response on 2026-12-13. See `docs/PRODUCTION_DEPLOY_DELTA_20261213.md` for the reconciliation and the deployed-versus-worktree delta. No gate status was changed by this pointer.
 **Scope note:** The opening statement describes the preparation actions in this record, not the full current production state. The production `lantern-media` deployment is documented in the dated status update below. The dated preparation sections do not document Nuxt production activation, production D1/R2 object mutation, secret provisioning, write enablement, DNS/route/domain change, or a production traffic switch; the later one-time Phase A activation is recorded in the addendum below. No commit, push, or merge was made by the preparation steps.
 
 ## Owner decisions recorded

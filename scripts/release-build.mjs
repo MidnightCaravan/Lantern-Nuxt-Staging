@@ -5,7 +5,6 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -25,6 +24,7 @@ import {
   computeFileHash,
   computeSourceTreeHash,
   manifestsMatch,
+  readTrustedJson,
   validateCommitSha,
   validateControlCheckout,
   validateManifestShape,
@@ -51,7 +51,7 @@ function commandText(result) {
 }
 
 function readState(root) {
-  return JSON.parse(readFileSync(path.resolve(root, 'docs/release-gates.json'), 'utf8'))
+  return readTrustedJson(root, 'docs/release-gates.json', 'release state')
 }
 
 export async function validateSourceCommitExists(root, sourceCommit, runCommand = defaultRunCommand) {
@@ -253,7 +253,11 @@ export async function buildRelease(options = {}) {
       throw new Error(`copied artifact hash ${copiedHash} does not match verified artifact ${manifest.artifactHash}`)
     }
 
-    const rootManifest = JSON.parse(readFileSync(path.join(rootOutput, ARTIFACT_MANIFEST_NAME), 'utf8'))
+    const rootManifest = readTrustedJson(
+      root,
+      path.relative(root, path.join(rootOutput, ARTIFACT_MANIFEST_NAME)),
+      'artifact manifest',
+    )
     if (!manifestsMatch(rootManifest, manifest)) {
       throw new Error('copied release manifest does not match the verified artifact manifest')
     }

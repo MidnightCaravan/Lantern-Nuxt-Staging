@@ -43,6 +43,9 @@ Current tests cover:
 
 - Password hash round-trip and legacy `scrypt:` rejection.
 - Login CSRF/origin enforcement, invalid credentials, unverified accounts, scrypt reset path, and staging session issuance resolved by `/api/auth/me`.
+- Login environment selection: staging lookup/password/verification/session against staging D1 with zero production reads, production sign-in returning 409 before either database is touched, and the production-write-enabled path verified only against fake D1.
+- Session lifecycle: HttpOnly browser-session cookie, persistence across sequential `/api/auth/me` and `/api/studio/profile` requests, logout cookie expiry, and rejection of forged session payloads.
+- CSRF double-submit cookies: duplicate-name cookie values, browser-session token lifetime, and same-origin enforcement (`tests/auth-csrf-browser.test.ts`), plus a dependency-free real-Safari check script (`scripts/browser-csrf-check.mjs`).
 - Registration staging-only writes, duplicate protection against production, and verification-token creation.
 - `GET /logout` returning 405 to match Flask.
 - Studio work reads, ownership 404s, anonymous 401s, title/description validation matching Flask, CSRF enforcement, production-session mutation blocking, draft-only deletion, and R2 key cleanup.
@@ -79,14 +82,22 @@ Email content: registration and resend messages now match Flask's distinct subje
 
 Comic page uploads: the canonical editor sends each file as a raw PUT (`comic_episode.html:1149-1166`), and the Worker stores `request.body` verbatim and inserts a page row with no empty-body check (`worker.py:241-278`). Nuxt mirrors that path, including zero-byte files. The legacy POST-form `if not data: continue` guard (`lantern_comic_editor.py:219-222`) is unreachable from the rendered UI and is not the migration target.
 
-Total: **121 passing tests** across 15 files.
+Total: **579 passing tests** across 52 files.
+
+Last verified: 2026-12-07, `npm run verify` (parity routes + full Vitest suite + Nuxt build) in worktree
+`lantern-t39-05-browser-verification` at commit `6c63746`. That commit is the tree the verification ran
+on; the documented release target remains `docs/release-gates.json` `sourceCommit` `962cd95`, so a
+release commitment needs a fresh commit and a matching sign-off. Test counts move with every added
+case; the count above is a dated observation, not a permanent invariant.
 
 ## Known gaps outside this harness
 
 See `docs/CUTOVER_READINESS.md` for the production-readiness gates, blockers, owners, and sign-off checklist. This harness verifies staging behavior only; it does not authorize deployment.
 
 - Comment reports are recorded exactly as in Flask (including 201/409); neither Flask nor Nuxt exposes a moderation queue or status transition, so this is not a parity gap.
-- Production authentication remains transitional only in that rate-limit counters currently target staging D1 while production is read-only. Session cookies and legacy `scrypt:` handling are verified parity with Flask and are no longer blockers.
+- Production authentication is disabled in this staging build. Login requests selecting Production return HTTP 409 before Production D1 is accessed. Staging authentication and its rate-limit counters operate against the Staging database. Production authentication remains subject to the separately approved cutover and write-selection policy.
+- Session cookies and legacy `scrypt:` handling are verified parity with Flask and are no longer blockers.
 - Production media still relies on the legacy Flask Worker and an unbound `lantern_media` binding.
+- Media privacy is an approved behavioral deviation from the Flask key-only `/media/*` branch: Nuxt authorizes D1-referenced published media publicly and requires the owning signed session for unpublished references. See `docs/MEDIA_PRIVACY_AND_CACHE_INVALIDATION.md`; fake D1/R2 tests do not establish live Cloudflare privacy or Worker ingress.
 - The migration runner was dry-run and then executed against remote staging D1. It detected existing `d1_migrations` history and applied a checksum backfill without replaying DDL; a re-plan is idempotent. A reviewed production migration plan remains pending.
 - `npm run deploy` remains intentionally disabled.

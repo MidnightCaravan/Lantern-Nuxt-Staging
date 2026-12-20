@@ -128,7 +128,14 @@ export function getAnonymousMutationTarget(event: any): MutationTarget {
 }
 
 /** Login is a read plus a durable rate-limit write. A missing value keeps the
- * legacy production default; an explicit invalid value fails closed. */
+ * legacy production default; an explicit invalid value fails closed.
+ *
+ * Production sign-in is disabled in this staging build: the flow writes the
+ * durable rate-limit counter and issues the credential used for later
+ * mutations, so it stays behind LANTERN_ENABLE_PRODUCTION_WRITES and returns
+ * 409 before production D1 is read or written
+ * (docs/PRODUCTION_WRITE_SELECTION_20261121.md §5). The message names sign-in
+ * because "read-only" alone wrongly implies that signing in still works. */
 export function getLoginMutationDatabase(event: any, requestedDatabase: unknown): { database: MutationDatabase; db: any } {
   if (requestedDatabase !== undefined && requestedDatabase !== null && requestedDatabase !== ''
     && requestedDatabase !== 'staging' && requestedDatabase !== 'production') {
@@ -140,7 +147,7 @@ export function getLoginMutationDatabase(event: any, requestedDatabase: unknown)
     db: getMutationDatabase(
       event,
       database,
-      'Production accounts are read-only in this Nuxt staging build.',
+      'Production sign-in is disabled in this Nuxt staging build.',
     ),
   }
 }

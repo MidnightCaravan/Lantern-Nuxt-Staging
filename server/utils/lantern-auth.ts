@@ -16,7 +16,10 @@ import {
 
 const SESSION_COOKIE = 'lantern_nuxt_session'
 const CSRF_COOKIE = 'lantern_nuxt_csrf'
-const CSRF_SECONDS = 2 * 60 * 60
+// Flask's SecureCookieSessionInterface validates every signed cookie against
+// PERMANENT_SESSION_LIFETIME, even when the browser cookie is session-only.
+// Flask's default is 31 days (2,678,400 seconds).
+export const FLASK_SESSION_MAX_AGE_SECONDS = 31 * 24 * 60 * 60
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
@@ -64,17 +67,47 @@ function secureCookie(event: any): boolean {
   return getRequestURL(event).protocol === 'https:'
 }
 
+/**
+ * Return every value the browser sent for the CSRF cookie.
+ *
+ * Browsers may send the same cookie name more than once: one value per
+ * (domain, path) pair. A cookie left behind at a deeper path (for example by an
+ * older deployment) is sent first, and h3 1.15's `getCookie` keeps only that
+ * first occurrence, so a stale duplicate used to shadow the current token and
+ * fail with "CSRF token missing or invalid." even though the page held a valid
+ * token. A single-cookie HTTP client such as Python's cookiejar cannot expose
+ * this, which is why the defect only appeared in a browser.
+ */
+function getCsrfCookieValues(event: any): string[] {
+  const header = getHeader(event, 'cookie') ?? ''
+  const values: string[] = []
+  for (const part of header.split(';')) {
+    const separator = part.indexOf('=')
+    if (separator === -1) continue
+    if (part.slice(0, separator).trim() !== CSRF_COOKIE) continue
+    const raw = part.slice(separator + 1).trim()
+    try {
+      values.push(decodeURIComponent(raw))
+    } catch {
+      values.push(raw)
+    }
+  }
+  return values
+}
+
 export function createCsrfCookie(event: any): string {
-  const current = getCookie(event, CSRF_COOKIE)
-  const token = current && current.length >= 32
-    ? current
-    : toBase64Url(crypto.getRandomValues(new Uint8Array(32)))
+  const current = getCsrfCookieValues(event).find(value => value.length >= 32)
+  const token = current ?? toBase64Url(crypto.getRandomValues(new Uint8Array(32)))
+  // Flask keeps the CSRF token in its signed session cookie, which has no
+  // Max-Age/Expires and therefore lives for the browser session
+  // (app.py:219-226 with Flask's default session cookie). A short fixed
+  // lifetime here made the token expire while an open page still held it,
+  // which produced a 403 that Flask never shows.
   setCookie(event, CSRF_COOKIE, token, {
     httpOnly: false,
     secure: secureCookie(event),
     sameSite: 'lax',
     path: '/',
-    maxAge: CSRF_SECONDS,
   })
   return token
 }
@@ -88,9 +121,12 @@ export function assertSameOriginAndCsrf(event: any, suppliedToken: unknown): voi
   if (originValue !== getRequestURL(event).origin) {
     throw createError({ statusCode: 403, statusMessage: 'Cross-origin request rejected.' })
   }
-  const cookieToken = getCookie(event, CSRF_COOKIE) ?? ''
   const bodyToken = typeof suppliedToken === 'string' ? suppliedToken : ''
-  if (!cookieToken || !bodyToken || !safeTextEqual(cookieToken, bodyToken)) {
+  // The submitted token must equal one of the cookie values the browser sent.
+  // Accepting any occurrence keeps the double-submit guarantee while ignoring
+  // the order in which a browser lists duplicate cookies.
+  const matchesCookie = !!bodyToken && getCsrfCookieValues(event).some(cookieToken => safeTextEqual(cookieToken, bodyToken))
+  if (!matchesCookie) {
     throw createError({ statusCode: 403, statusMessage: 'CSRF token missing or invalid.' })
   }
 }
@@ -136,12 +172,11 @@ async function getHmacKey(secret: string): Promise<CryptoKey> {
 
 export async function createLanternSession(event: any, userId: number, database: LanternAuthDatabase = 'production'): Promise<void> {
   const secret = getSessionSecret(event)
-  const now = Math.floor(Date.now() / 1000)
-  // Flask's default session cookie is a browser-session cookie: no
-  // Max-Age/Expires and no timestamp in the signed payload (app.py:52-75,
-  // lantern_auth.py:512-514). Reproduce that instead of imposing a hard 12h
-  // lifetime that Flask does not have.
-  const payload = toBase64Url(encoder.encode(JSON.stringify({ v: 1, uid: userId, db: database, iat: now })))
+  const nowSeconds = Math.floor(Date.now() / 1000)
+  // Flask's session cookie is browser-session scoped, but its serializer still
+  // rejects signatures older than PERMANENT_SESSION_LIFETIME (31 days by
+  // default). Preserve the browser-session cookie and enforce that age here.
+  const payload = toBase64Url(encoder.encode(JSON.stringify({ v: 1, uid: userId, db: database, iat: nowSeconds })))
   const key = await getHmacKey(secret)
   const signature = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(payload)))
   setCookie(event, SESSION_COOKIE, `${payload}.${toBase64Url(signature)}`, {
@@ -168,18 +203,26 @@ export async function getLanternSessionIdentity(event: any): Promise<LanternSess
     if (!await crypto.subtle.verify('HMAC', key, signature, encoder.encode(payloadPart))) throw new Error('Invalid signature')
     const payload = JSON.parse(decoder.decode(fromBase64Url(payloadPart)))
     const userId = Number(payload?.uid)
-    // New cookies deliberately have no exp, matching Flask's session cookie.
-    // Cookies issued before this change still carry exp and are honoured until
-    // that timestamp, so existing staging sessions are not invalidated.
+    // Older Nuxt cookies carry exp and remain valid only until that timestamp.
+    // New browser-session cookies have no exp, so enforce Flask's signed-cookie
+    // max_age against their signed iat claim. Reject missing, malformed, future,
+    // and over-age timestamps rather than treating them as non-expiring.
+    const nowSeconds = Math.floor(Date.now() / 1000)
     const hasExpiry = payload?.exp !== undefined
     const expires = Number(payload?.exp)
-    const expired = hasExpiry && (!Number.isSafeInteger(expires) || expires <= Math.floor(Date.now() / 1000))
+    const expired = hasExpiry && (!Number.isSafeInteger(expires) || expires <= nowSeconds)
+    const invalidIssuedAt = !hasExpiry && (
+      !Number.isSafeInteger(payload?.iat)
+      || payload.iat < 0
+      || payload.iat > nowSeconds
+      || nowSeconds - payload.iat > FLASK_SESSION_MAX_AGE_SECONDS
+    )
     // Older v1 cookies did not include db; those remain production sessions.
     if (payload?.db !== undefined && payload.db !== 'staging' && payload.db !== 'production') {
       throw new Error('Invalid session database')
     }
     const database: LanternAuthDatabase = payload?.db === 'staging' ? 'staging' : 'production'
-    if (payload?.v !== 1 || !Number.isSafeInteger(userId) || userId <= 0 || expired) {
+    if (payload?.v !== 1 || !Number.isSafeInteger(userId) || userId <= 0 || expired || invalidIssuedAt) {
       throw new Error('Invalid or expired session')
     }
     return { userId, database }
@@ -209,6 +252,33 @@ export async function hashLanternVerificationToken(token: string): Promise<strin
   return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
+const LANTERN_MAIL_SENDER_NAME = 'Lantern'
+const LANTERN_DEFAULT_MAIL_ADDRESS = 'no-reply@lantern.local'
+
+function firstNonEmptyEnvValue(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return ''
+}
+
+/**
+ * Resolve the Brevo sender the way Flask does: LANTERN_MAIL_FROM, then the
+ * SMTP username, then no-reply@lantern.local (app.py:86-94 and
+ * lantern_email.py:22-25). A configured display name supplies the address;
+ * the visible sender name stays Lantern, matching Flask's Brevo payload.
+ */
+export function resolveLanternMailSender(env: Record<string, any>): { name: string; email: string } {
+  const configured = firstNonEmptyEnvValue(
+    env?.LANTERN_MAIL_FROM,
+    env?.MAIL_FROM,
+    env?.LANTERN_SMTP_USERNAME,
+  )
+  const displayNameMatch = /^[^<>]*<\s*([^<>]+?)\s*>$/.exec(configured)
+  const email = (displayNameMatch?.[1] ?? configured).trim()
+  return { name: LANTERN_MAIL_SENDER_NAME, email: email || LANTERN_DEFAULT_MAIL_ADDRESS }
+}
+
 export async function sendLanternVerificationEmail(
   event: any,
   email: string,
@@ -218,12 +288,12 @@ export async function sendLanternVerificationEmail(
 ): Promise<boolean> {
   const env = getLanternAuthEnv(event)
   const apiKey = env.LANTERN_BREVO_API_KEY
-  const sender = env.LANTERN_MAIL_FROM || env.MAIL_FROM
+  const sender = resolveLanternMailSender(env)
 
-  if (typeof apiKey !== 'string' || !apiKey.trim() || typeof sender !== 'string' || !sender.trim()) {
+  if (typeof apiKey !== 'string' || !apiKey.trim()) {
     console.error('[Lantern email] Missing configuration:', {
       apiKeyConfigured: typeof apiKey === 'string' && !!apiKey.trim(),
-      senderConfigured: typeof sender === 'string' && !!sender.trim(),
+      senderConfigured: true,
     })
     return false
   }
@@ -247,7 +317,7 @@ export async function sendLanternVerificationEmail(
     : `Welcome to Lantern.\n\nYour account has been created successfully.\n\nPlease verify your email address by opening this link:\n\n${verifyUrl}\n\nThis verification link expires in 24 hours.\n\nIf you did not create this account, you can safely ignore this email.\n\n— Lantern`
 
   const payload = {
-    sender: { name: 'Lantern', email: sender.trim() },
+    sender,
     to: [{ email }],
     subject,
     textContent,
@@ -266,7 +336,7 @@ export async function sendLanternVerificationEmail(
 
     if (!response.ok) {
       const safeMessage = typeof details.message === 'string'
-        ? details.message.replaceAll(sender.trim(), '[sender]').replaceAll(email, '[recipient]').slice(0, 400)
+        ? details.message.replaceAll(sender.email, '[sender]').replaceAll(email, '[recipient]').slice(0, 400)
         : 'Brevo returned an error.'
 
       console.error('[Lantern email] Brevo rejected the message:', {

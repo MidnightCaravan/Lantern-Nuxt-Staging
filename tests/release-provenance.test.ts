@@ -4,10 +4,14 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   computeArtifactHash,
+  computeFileHash,
   computeSourceTreeHash,
   isValidCommitSha,
   manifestsMatch,
   parseJsonc,
+  readTrustedFile,
+  readTrustedJson,
+  trustedRegularFileProblem,
   validateCommitSha,
   validateControlCheckout,
   validateManifestShape,
@@ -59,6 +63,71 @@ describe('release provenance validation', () => {
 
       writeFileSync(path.join(repo.root, 'docs/untracked.json'), '{}\n')
       expect(validateTrackedCleanFiles(repo.root, ['docs/untracked.json']).some((item: string) => item.includes('not tracked'))).toBe(true)
+    } finally {
+      repo.cleanup()
+    }
+  })
+
+  it('rejects symlinked, directory, missing, absolute, and escaping trusted control paths', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'lantern-trusted-file-test-'))
+    const outside = mkdtempSync(path.join(tmpdir(), 'lantern-trusted-outside-test-'))
+    try {
+      mkdirSync(path.join(root, 'docs'))
+      writeFileSync(path.join(root, 'docs', 'state.json'), '{"approved":true}\n')
+      symlinkSync('state.json', path.join(root, 'docs', 'link.json'))
+      mkdirSync(path.join(root, 'docs', 'directory.json'))
+      writeFileSync(path.join(outside, 'outside.json'), '{"outside":true}\n')
+      symlinkSync(outside, path.join(root, 'docs', 'escape'))
+
+      expect(readTrustedFile(root, 'docs/state.json', 'fixture')).toBe('{"approved":true}\n')
+      expect(readTrustedJson(root, 'docs/state.json', 'fixture')).toEqual({ approved: true })
+      expect(() => readTrustedJson(root, 'docs/link.json', 'fixture'))
+        .toThrow(/fixture: must be a regular file, not a symbolic link/)
+      expect(() => readTrustedJson(root, 'docs/directory.json', 'fixture'))
+        .toThrow(/fixture: must be a regular file/)
+      expect(() => readTrustedJson(root, 'docs/missing.json', 'fixture'))
+        .toThrow(/fixture: file is missing/)
+      expect(() => readTrustedJson(root, '../outside.json', 'fixture'))
+        .toThrow(/fixture: path escapes the repository/)
+      expect(() => readTrustedJson(root, path.join(outside, 'outside.json'), 'fixture'))
+        .toThrow(/fixture: path must be repository-relative/)
+      expect(() => readTrustedJson(root, 'docs\\state.json', 'fixture'))
+        .toThrow(/fixture: path must be repository-relative/)
+      expect(() => readTrustedJson(root, 'docs/escape/outside.json', 'fixture'))
+        .toThrow(/fixture: resolves outside the repository/)
+
+      expect(trustedRegularFileProblem(root, 'docs/state.json', 'control file')).toBeNull()
+      expect(trustedRegularFileProblem(root, 'docs/link.json', 'control file'))
+        .toBe('control file: docs/link.json must be a regular file, not a symbolic link')
+      expect(trustedRegularFileProblem(root, 'docs/directory.json', 'control file'))
+        .toBe('control file: docs/directory.json must be a regular file')
+      expect(trustedRegularFileProblem(root, '../outside.json', 'control file'))
+        .toBe('control file: ../outside.json path escapes the repository')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects symlinked, directory, absolute, and escaping tracked control paths', () => {
+    const repo = createTempGitRepo()
+    try {
+      const docs = path.join(repo.root, 'docs')
+      writeFileSync(path.join(docs, 'state.json'), '{}\n')
+      symlinkSync('state.json', path.join(docs, 'link.json'))
+      mkdirSync(path.join(docs, 'directory.json'))
+
+      const problems = validateTrackedCleanFiles(repo.root, [
+        'docs/link.json',
+        'docs/directory.json',
+        '../outside.json',
+        path.join(tmpdir(), 'absolute.json'),
+      ]).join('\n')
+
+      expect(problems).toContain('control file: docs/link.json must be a regular file, not a symbolic link')
+      expect(problems).toContain('control file: docs/directory.json must be a regular file')
+      expect(problems).toContain('control file: ../outside.json path escapes the repository')
+      expect(problems).toContain('path must be repository-relative')
     } finally {
       repo.cleanup()
     }
@@ -145,6 +214,58 @@ describe('release provenance validation', () => {
     expect(validateManifestShape({ ...left, sourceRef: 'refs/tags/v1' }).some((item: string) => item.includes('sourceRef is not permitted'))).toBe(true)
   })
 
+  it('refuses to hash symbolic links and non-regular files', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'lantern-hash-regular-test-'))
+    try {
+      const target = path.join(root, 'target.txt')
+      const link = path.join(root, 'link.txt')
+      const directory = path.join(root, 'directory')
+      writeFileSync(target, 'approved content\n')
+      symlinkSync(target, link)
+      mkdirSync(directory)
+
+      expect(() => computeFileHash(link)).toThrow(/symbolic link/)
+      expect(() => computeFileHash(directory)).toThrow(/non-regular file/)
+      expect(computeFileHash(target).size).toBeGreaterThan(0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects symlinked or non-regular production and media Wrangler configs', () => {
+    for (const [configName, label] of [
+      ['wrangler.release.jsonc', 'production config'],
+      ['wrangler.media-release.jsonc', 'media config'],
+    ]) {
+      for (const variant of ['symlink', 'directory'] as const) {
+        const root = mkdtempSync(path.join(tmpdir(), 'lantern-a1-file-type-test-'))
+        const targetRoot = mkdtempSync(path.join(tmpdir(), 'lantern-a1-target-test-'))
+        try {
+          writeApprovedA1Configs(root)
+          const configPath = path.join(root, configName)
+          if (variant === 'symlink') {
+            const targetPath = path.join(targetRoot, configName)
+            writeFileSync(targetPath, readFileSync(configPath))
+            rmSync(configPath)
+            symlinkSync(targetPath, configPath)
+          } else {
+            rmSync(configPath)
+            mkdirSync(configPath)
+          }
+
+          const problems = validateProductionConfig(root)
+          expect(problems.some((item: string) => item.startsWith(`${label}:`))).toBe(true)
+          expect(problems.join('\n')).toMatch(
+            variant === 'symlink' ? /must be a regular file, not a symbolic link/ : /must be a regular file/,
+          )
+        } finally {
+          rmSync(root, { recursive: true, force: true })
+          rmSync(targetRoot, { recursive: true, force: true })
+        }
+      }
+    }
+  })
+
   it('parses full-line JSONC comments', () => {
     expect(parseJsonc('// note\n{\n  // another note\n  "name": "lantern"\n}\n')).toEqual({ name: 'lantern' })
   })
@@ -203,6 +324,50 @@ describe('release architecture validation', () => {
       expect(problems.some((item: string) => item.includes('media config: workers_dev must remain false'))).toBe(true)
       expect(problems.some((item: string) => item.includes('media config: d1_databases must remain absent'))).toBe(true)
       expect(problems.some((item: string) => item.includes('media config: unexpected key d1_databases'))).toBe(true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('accepts the disabled cache block in both release configs and rejects malformed cache settings', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'lantern-a1-cache-test-'))
+    try {
+      writeApprovedA1Configs(root)
+      expect(validateProductionConfig(root)).toEqual([])
+
+      const releasePath = path.join(root, 'wrangler.release.jsonc')
+      const mediaPath = path.join(root, 'wrangler.media-release.jsonc')
+      const releaseConfig = JSON.parse(readFileSync(releasePath, 'utf8'))
+      const mediaConfig = JSON.parse(readFileSync(mediaPath, 'utf8'))
+
+      const expectProblem = (
+        target: 'production' | 'media',
+        mutate: (config: any) => void,
+        expected: string,
+      ) => {
+        const file = target === 'production' ? releasePath : mediaPath
+        const config = JSON.parse(readFileSync(file, 'utf8'))
+        mutate(config)
+        writeJson(file, config)
+        const problems = validateProductionConfig(root)
+        expect(problems.some((item: string) => item.includes(expected))).toBe(true)
+        writeJson(file, target === 'production' ? releaseConfig : mediaConfig)
+      }
+
+      expectProblem('production', (config) => { config.cache.enabled = true }, 'production config: cache.enabled must be false')
+      expectProblem('production', (config) => { config.cache.enabled = 'no' }, 'production config: cache.enabled must be a boolean')
+      expectProblem('production', (config) => { config.cache.mode = 'bypass' }, 'production config: unexpected cache option mode')
+      expectProblem('production', (config) => { delete config.cache }, 'production config: cache must remain present')
+      expectProblem('production', (config) => { config.cache = [] }, 'production config: cache must be an object')
+
+      expectProblem('media', (config) => { config.cache.enabled = true }, 'media config: cache.enabled must be false')
+      expectProblem('media', (config) => { delete config.cache }, 'media config: cache must remain present')
+      expectProblem('media', (config) => { config.cache.purge = true }, 'media config: unexpected cache option purge')
+
+      const releaseWithOptional = JSON.parse(readFileSync(releasePath, 'utf8'))
+      releaseWithOptional.cache.cross_version_cache = false
+      writeJson(releasePath, releaseWithOptional)
+      expect(validateProductionConfig(root)).toEqual([])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
