@@ -323,3 +323,54 @@ active versions above. The media privacy gate has not been activated.
 The December 20 G3 sign-off does not itself authorize upload, deployment,
 traffic activation, cache purge, rollback, or production data changes.
 A separate explicit production-window authorization is still required.
+
+
+## 16. December 20, 2026 — candidate upload and immediate rollback
+
+### Uploaded candidate
+
+- Worker: `lantern`.
+- Application source: `0456fec6a63ae8d1d0b4571561641ed51ca1de42`.
+- Uploaded version number: 54.
+- Uploaded version ID: `27d3f239-c852-4a68-9d02-505f50badc90`.
+- Upload completed: 2026-12-20 08:11:35 UTC.
+- Artifact SHA-256: `sha256:f7217589f2c191a01591ec8f297d2c2439a788eaccb7649eb635d40e1263d1c5`.
+- Cache metadata on version 54: `enabled=false`,
+  `cross_version_cache=false`.
+- Bindings verified on the uploaded version: ASSETS, production D1
+  `lantern_db`, production R2 `lantern_media`, and
+  `LANTERN_MEDIA_ORIGIN` targeting `lantern-media`.
+- Required secret names were present in version metadata; no secret
+  values were requested or exposed.
+- `LANTERN_ENABLE_PRODUCTION_WRITES` remains absent.
+
+### Traffic state after upload
+
+The post-upload deployment status check confirmed:
+
+- Deployment: `053ded69-4ea0-478b-9f0f-aec14e091876`.
+- Previous live version: `de1a66c6-d26f-46af-988f-ecb6ba3c520d`.
+- Previous live traffic: 100%.
+- Uploaded version 54 has not been deployed.
+- No production traffic change occurred during upload.
+
+### Immediate rollback for this candidate
+
+For a failure after activating version 54, the immediate rollback target
+is version 53, `de1a66c6-d26f-46af-988f-ecb6ba3c520d`, which was the last
+production version before this candidate.
+
+The earlier runbook target
+`93be1fa1-8ac2-49c7-adf3-2682b3be8365` is the historic pre-A1 Flask
+fallback. It is not the first rollback target for this December 20
+upgrade. Preserve it as a deeper fallback only.
+
+Before any rollback, recheck that version 53 still exists and inspect
+its bindings and deployment metadata. Any production rollback still
+requires separate explicit owner authorization.
+
+### Activation boundary
+
+No version deployment, traffic change, cache purge, media Worker
+deployment, D1 operation, R2 object operation, secret change, or
+production write was performed by this upload record.
