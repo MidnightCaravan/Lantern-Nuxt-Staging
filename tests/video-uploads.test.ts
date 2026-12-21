@@ -233,6 +233,34 @@ describe('direct video upload', () => {
 })
 
 describe('multipart video upload', () => {
+  it('passes a known-length byte array to R2', async () => {
+    const { bucket, env } = setup()
+    const session = await makeSession(7, 'staging', env)
+    const { key, uploadId } = await startUpload(env, session)
+
+    let receivedPartBody: unknown = null
+    const originalResume = bucket.resumeMultipartUpload.getMockImplementation()
+    expect(originalResume).toBeDefined()
+
+    bucket.resumeMultipartUpload.mockImplementationOnce((uploadKey, id) => {
+      const upload = originalResume!(uploadKey, id)
+      const originalUploadPart = upload.uploadPart.bind(upload)
+      return {
+        ...upload,
+        uploadPart: async (partNumber, body) => {
+          receivedPartBody = body
+          return originalUploadPart(partNumber, body)
+        },
+      }
+    })
+
+    const result = await callHandler(partHandler, { env, ...partOptions(session, key, uploadId) })
+
+    expect(result.status).toBe(200)
+    expect(receivedPartBody).toBeInstanceOf(Uint8Array)
+    expect((receivedPartBody as Uint8Array).byteLength).toBe(5)
+    expect(new TextDecoder().decode(receivedPartBody as Uint8Array)).toBe('abcde')
+  })
   it('starts, uploads a part, and completes with the Worker-compatible key and D1 reference', async () => {
     const { staging, bucket, env } = setup()
     const session = await makeSession(7, 'staging', env)
