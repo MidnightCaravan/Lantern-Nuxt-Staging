@@ -36,7 +36,11 @@
   "overrides": {
     "cross-spawn": "^7.1.2",
     "node-forge": "^1.4.5",
-    "terser": "^5.51.4"
+    "terser": "^5.51.4",
+    "@mapbox/node-pre-gyp": {
+      "tar": "8.1.10"
+    },
+    "minimatch": "11.0.19"
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
