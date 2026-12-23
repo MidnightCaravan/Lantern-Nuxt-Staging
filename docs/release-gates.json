@@ -1,12 +1,12 @@
 {
   "release": "lantern-nuxt",
   "approvalModel": "single-owner",
-  "sourceCommit": "0d0e9393b02a50da3193e72a3076b422b04e4abd",
+  "sourceCommit": "3e315b1f1b1eaf04b26e97c7af06ade09385e293",
   "gates": {
     "G0": {
       "title": "Staging behavioral parity",
-      "pass": false,
-      "evidence": "GitHub Actions Verify workflow 50724528621 passed for this source: 61 test files, 768 tests, route coverage, and Cloudflare production build. However, the route check explicitly verifies coverage only, not behavioral parity. Fresh staging runtime/behavioral verification for this exact candidate remains pending."
+      "pass": true,
+      "evidence": "Candidate-specific staging verification completed for exact source 3e315b1f1b1eaf04b26e97c7af06ade09385e293. Rehearsal candidate #36 passed smoke checks (9/9), published-media checks (9/9), and multipart upload E2E with cleanup verified. Baseline #33 was restored and post-restoration checks passed. See docs/G0_STAGING_VERIFICATION_20261223.md. Formal owner acceptance recorded 2026-12-23: Christian Tarigan approved G0 for this exact source."
     },
     "G1": {
       "title": "Operational readiness",
@@ -22,8 +22,8 @@
     },
     "G3": {
       "title": "Explicit sign-off",
-      "pass": false,
-      "evidence": "Fresh single-owner approval is pending for application source commit 0d0e9393b02a50da3193e72a3076b422b04e4abd. Previous approval applies to a different source commit and does not approve this candidate. No deployment or production operation is authorized.",
+      "pass": true,
+      "evidence": "Fresh single-owner approval recorded 2026-12-23 for exact source 3e315b1f1b1eaf04b26e97c7af06ade09385e293. Christian Tarigan approved the release candidate, acknowledged that no independent human review was performed, and accepted the combined infrastructure and security risk. This approval does not authorize production deployment or further production operations.",
       "blockers": []
     }
   },

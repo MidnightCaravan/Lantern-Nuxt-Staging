@@ -25,6 +25,7 @@
 
   // Safe, separate testing endpoint. No production hostname is involved.
   "workers_dev": true,
+  "preview_urls": false,
 
   "main": "./.output/server/index.mjs",
   "compatibility_date": "2026-11-13",
