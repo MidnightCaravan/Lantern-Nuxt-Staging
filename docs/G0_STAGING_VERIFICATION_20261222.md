@@ -661,12 +661,11 @@ release-gate approval:
 - G0 is **not** changed to passed by this document; formal release-gate approval
   remains a separate owner decision.
 - Source commit pin remains `ac0733b2bfed9c3a8bec735962a51c901eb493a8`.
-- No commit, push, merge, or production operation was performed.
+- No commit, push, merge, or production operation was performed during the verification sequence before this evidence-package commit.
 - No persistent staging fixture or candidate traffic remains; staging is on
   original version #33 at 100%.
 
-Final uncommitted worktree status (HEAD unchanged at
-`ac0733b2bfed9c3a8bec735962a51c901eb493a8`):
+Pre-commit worktree status snapshot (recorded immediately before the evidence-package commit, when HEAD was `ac0733b2bfed9c3a8bec735962a51c901eb493a8`):
 
 ```text
  M package.json
@@ -751,3 +750,20 @@ The rehearsal Worker remains on original baseline #33 at 100%. The
 This addendum does not itself grant formal G0 approval or change the
 application source pin, `docs/release-gates.json`, or
 `docs/release-signoff.json`.
+
+
+## Addendum B — Evidence package commit (2026-12-23)
+
+- Branch: `fix/g0-staging-media-verification-20261222`.
+- Local evidence commit: `79191a6bab17b133137c6eba9e1ce19ff7eb2fbd`.
+- Parent commit: `ac0733b2bfed9c3a8bec735962a51c901eb493a8`.
+- Commit message: `test(staging): add isolated G0 verification tools`.
+- The six-file evidence package was committed locally; the working tree was
+  clean immediately afterward.
+- This commit has not been pushed, merged, or deployed.
+- The application source pin remains
+  `ac0733b2bfed9c3a8bec735962a51c901eb493a8`.
+- `docs/release-gates.json` and `docs/release-signoff.json` remain unchanged.
+- This commit does not grant formal G0 approval. Source pin and candidate
+  provenance must be reconciled separately before a release candidate is
+  approved or deployed.
