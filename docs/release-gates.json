@@ -5,8 +5,8 @@
   "gates": {
     "G0": {
       "title": "Staging behavioral parity",
-      "pass": false,
-      "evidence": "Candidate-specific staging verification completed for exact source 3e315b1f1b1eaf04b26e97c7af06ade09385e293. Rehearsal candidate #36 passed smoke checks (9/9), published-media checks (9/9), and multipart upload E2E with cleanup verified. Baseline #33 was restored and post-restoration checks passed. See docs/G0_STAGING_VERIFICATION_20261223.md. Formal owner acceptance remains pending."
+      "pass": true,
+      "evidence": "Candidate-specific staging verification completed for exact source 3e315b1f1b1eaf04b26e97c7af06ade09385e293. Rehearsal candidate #36 passed smoke checks (9/9), published-media checks (9/9), and multipart upload E2E with cleanup verified. Baseline #33 was restored and post-restoration checks passed. See docs/G0_STAGING_VERIFICATION_20261223.md. Formal owner acceptance recorded 2026-12-23: Christian Tarigan approved G0 for this exact source."
     },
     "G1": {
       "title": "Operational readiness",
@@ -22,8 +22,8 @@
     },
     "G3": {
       "title": "Explicit sign-off",
-      "pass": false,
-      "evidence": "Fresh single-owner approval for exact source 3e315b1f1b1eaf04b26e97c7af06ade09385e293 is pending.",
+      "pass": true,
+      "evidence": "Fresh single-owner approval recorded 2026-12-23 for exact source 3e315b1f1b1eaf04b26e97c7af06ade09385e293. Christian Tarigan approved the release candidate, acknowledged that no independent human review was performed, and accepted the combined infrastructure and security risk. This approval does not authorize production deployment or further production operations.",
       "blockers": []
     }
   },
