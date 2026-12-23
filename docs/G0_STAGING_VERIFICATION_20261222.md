@@ -767,3 +767,73 @@ application source pin, `docs/release-gates.json`, or
 - This commit does not grant formal G0 approval. Source pin and candidate
   provenance must be reconciled separately before a release candidate is
   approved or deployed.
+
+## Addendum C — Live multipart cleanup assertion exercised (2026-12-23)
+
+This addendum records the live staging run performed after Addenda A and B.
+It supersedes the earlier forward-looking statements in Addendum A.3 and A.5
+that the new `comic_pages` cleanup assertion had not yet been exercised.
+
+### C.1 Environment and preflight
+
+- Run identifier: `mxzj8wcw-802efaf4c76d`.
+- Worker: `lantern-nuxt-rehearsal`.
+- Active deployment: `c815f2cf-40ca-4b9b-9a75-72b603a0839e`.
+- Active version: baseline #33,
+  `ca2ee262-e979-4127-9b5b-c7ef5089cd10`, at 100%.
+- Staging D1: `lantern-staging-db`,
+  `5ce6be03-45c1-465e-a461-20e40148404e`.
+- Staging R2: `lantern-staging-media`.
+- All 16 preflight checks passed. The script confirmed the rehearsal
+  configuration, account identity, active deployment/version, bindings,
+  staging schema, R2 identity, health endpoint, and anonymous auth state.
+- The pre-run `auth_rate_limits` snapshot contained four rows.
+
+### C.2 Live multipart and access-control results
+
+- Disposable staging user created and authenticated successfully.
+- Disposable draft Video created as work ID `31`.
+- Multipart start and both parts succeeded: 16,777,216 bytes and 4,097 bytes.
+- Multipart completion succeeded; total uploaded size was 16,781,313 bytes.
+- D1 `video_path` and the Studio media reference matched the completed upload.
+- Full media GET returned HTTP 200 and matched the expected SHA-256.
+- HEAD returned HTTP 200 with the expected media type and byte-range support.
+  Nitro stripped the Content-Length header on this response.
+- Boundary-range GET returned HTTP 206 with the expected 16 bytes and
+  Content-Range.
+- Anonymous access to the draft media remained private and returned HTTP 404.
+
+### C.3 Cleanup verification
+
+- Draft work deletion returned HTTP 200.
+- The exact temporary R2 object key was confirmed absent.
+- D1 cleanup verification returned zero for every checked fixture category:
+  users, works, chapters, episodes, `comic_pages`, comments, and email tokens.
+- `auth_rate_limits` was restored and verified identical to its exact
+  four-row pre-run snapshot.
+- Temporary fixture identifiers removed:
+  user ID `16`, work ID `31`, and the exact upload object recorded in the
+  execution output.
+- The live run ended with `SUCCESS: multipart E2E passed and cleanup was verified`.
+
+This live run exercises the `comic_pages` cleanup assertion that had
+previously only passed syntax and dry-run checks. It was performed against
+the restored baseline #33, not candidate #35.
+
+### C.4 Scope and approval boundary
+
+The live test made temporary, isolated staging D1 and R2 changes and verified
+their cleanup. It did not deploy or activate a Worker version, change traffic,
+modify production, or edit release-gate/sign-off files. Baseline #33 remained
+active at 100%.
+
+Addendum B's statement that the evidence commit had not yet been pushed is
+retained as a snapshot of the state at the time it was written. Subsequently,
+the branch was pushed and draft PR #22 was opened:
+https://github.com/MidnightCaravan/Lantern-Nuxt-Staging/pull/22
+
+This addendum records technical staging evidence only. It does not grant
+formal G0 approval, validate candidate #35's source provenance, change the
+application source pin, or modify `docs/release-gates.json` or
+`docs/release-signoff.json`. Final candidate-specific verification and
+release-owner approval remain separate gates.
