@@ -374,3 +374,40 @@ requires separate explicit owner authorization.
 No version deployment, traffic change, cache purge, media Worker
 deployment, D1 operation, R2 object operation, secret change, or
 production write was performed by this upload record.
+
+
+## 17. December 23, 2026 — current approved release candidate
+
+This dated clarification supersedes the December 20, 2026 candidate in §15 as
+the current approved release-candidate reference. It does not rewrite or remove
+the historical facts in §§1–16; those dated records remain as written.
+
+### Approved December 23 candidate
+
+| Field | Value |
+|---|---|
+| Application source commit | `3e315b1f1b1eaf04b26e97c7af06ade09385e293` |
+| Build ID | `lantern-2026-12-23T05-37-35-699Z-3e315b1f1b1e-83e7803b-e470-4ea0-a200-ccac5d374bd3` |
+| Artifact SHA-256 | `46ab7c1d70e758285adc4ae1693380e45d7806c653d1798d9a1c317d7041ed38` |
+| Gate status | G0, G1, G2, and G3 are marked `pass: true` in `docs/release-gates.json`; the file's `sourceCommit` is `3e315b1f1b1eaf04b26e97c7af06ade09385e293` |
+| Approval | Matching single-owner approval is recorded in `docs/release-signoff.json` for commit `3e315b1f1b1eaf04b26e97c7af06ade09385e293` |
+| G0 technical evidence | `docs/G0_STAGING_VERIFICATION_20261223.md` |
+
+The December 23, 2026 application source is the current approved release
+candidate. No independent human review and no independently signed build
+attestation are claimed.
+
+### Historical December 20 record boundary
+
+The December 20, 2026 candidate, upload record, and production-state
+observations in §§15–16 are historical records of that date. They are superseded
+by this section only as the current candidate reference and are not restated as
+current live production state. This section does not assert a current production
+deployment, active version, traffic state, or dashboard observation.
+
+### Production authorization boundary
+
+This approval and the G0 staging evidence do not authorize another production
+deployment, traffic change, production write, rollback, migration, or any other
+production action. Any future production operation still requires separate
+explicit owner authorization.
