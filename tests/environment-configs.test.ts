@@ -31,6 +31,7 @@ describe('production and rehearsal Worker configurations', () => {
     const { source, config, serialized } = await load(REHEARSAL_CONFIG)
     expect(config.name).toBe('lantern-nuxt-rehearsal')
     expect(config.workers_dev).toBe(true)
+    expect(config.preview_urls).toBe(false)
     expect(config.routes).toBeUndefined()
     expect(config.route).toBeUndefined()
     expect(config.triggers).toBeUndefined()
@@ -79,6 +80,7 @@ describe('production and rehearsal Worker configurations', () => {
     expect(rehearsal.config.name).toBe('lantern-nuxt-rehearsal')
     expect(production.config.workers_dev).toBe(true)
     expect(rehearsal.config.workers_dev).toBe(true)
+    expect(rehearsal.config.preview_urls).toBe(false)
     // Approved A1: production forwards /media/* to the private media Worker.
     expect(production.config.services).toEqual([{
       binding: 'LANTERN_MEDIA_ORIGIN',

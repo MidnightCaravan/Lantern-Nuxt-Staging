@@ -131,7 +131,7 @@ describe('A1 production media Worker', () => {
 
     const wranglerPackage = JSON.parse(await readFile(path.resolve(process.cwd(), 'node_modules/wrangler/package.json'), 'utf8'))
     const wranglerSchema = JSON.parse(await readFile(path.resolve(process.cwd(), 'node_modules/wrangler/config-schema.json'), 'utf8'))
-    expect(wranglerPackage.version).toBe('4.162.0')
+    expect(wranglerPackage.version).toBe('4.176.0')
     expect(wranglerSchema.definitions.RawConfig.properties.cache.$ref).toBe('#/definitions/CacheOptions')
     expect(wranglerSchema.definitions.RawEnvironment.properties.cache.$ref).toBe('#/definitions/CacheOptions')
     expect(wranglerSchema.definitions.CacheOptions.properties.enabled.type).toBe('boolean')

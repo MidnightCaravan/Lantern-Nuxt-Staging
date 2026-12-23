@@ -252,3 +252,162 @@ authorize a new Worker deployment, rollback, secret change, D1 migration, R2
 mutation, route/domain/DNS change, traffic change, or any other production
 operation. Those actions remain separately gated by explicit owner
 authorization.
+
+
+## 15. December 20, 2026 — updated candidate and production review
+
+### Approved application candidate
+
+- Application source commit: `0456fec6a63ae8d1d0b4571561641ed51ca1de42`.
+- Owner G3 sign-off is recorded on 2026-12-20 for this exact source commit.
+- Release artifact build: `lantern-2026-12-20T02-47-49-805Z-0456fec6a63a-530bbd7e-520b-47af-977d-d72b855b5eee`.
+- Release artifact SHA-256: `sha256:f7217589f2c191a01591ec8f297d2c2439a788eaccb7649eb635d40e1263d1c5`.
+- Local release preflight passed and `npm run release:check` reported READY.
+- Control commit when this review was recorded: `2214242d27d9f535d538dfac63c0efdcbd4d7abe`.
+- These checks did not upload a Worker version, deploy, or change traffic.
+
+### Production state — read-only report
+
+Cloudflare metadata report: `.cache/b1-cloudflare-preflight/report-20261220T030409Z.json`, generated `2026-12-20T03:03:45.528694+00:00`.
+
+- `lantern`: deployment `053ded69-4ea0-478b-9f0f-aec14e091876`; version `de1a66c6-d26f-46af-988f-ecb6ba3c520d`; 100% traffic.
+- `lantern-media`: deployment `179c3f11-c97b-4ab0-bfa0-007225156ac9`; version `0b49a4af-8ad8-447d-b29b-2358ebe2e3af`; 100% traffic.
+- `LANTERN_MEDIA_ORIGIN` binding: `confirmed_in_worker_settings`.
+- Production D1 binding: `verified`.
+- Both production R2 bindings: `verified`.
+- Production write flag: `absent_from_worker_settings_metadata`.
+- Session secret name presence: `present_in_worker_settings_metadata`. No secret value was requested.
+- Historic rollback version: `verified_from_metadata_list`. Its presence does not authorize rollback.
+- R2 public-access API check: `UNVERIFIED` because Cloudflare returned HTTP 403 / error 10000. No R2 objects were accessed.
+
+The `lantern-media` Dashboard Overview observed on 2026-12-20 showed
+“No URLs enabled”, zero custom domains, and `workers.dev` disabled. The
+R2 Development URL disabled / no custom domain observation remains
+owner-supplied Dashboard evidence; the latest API check was inconclusive.
+
+### Workers Cache evidence and limitations
+
+- The `lantern` built-in Metrics dashboard was inspected for the last 24
+  hours. The owner-observed bottom of the dashboard showed no Cache section.
+- The `lantern-media` Metrics screenshot captured the top of the dashboard;
+  its bottom section was not captured.
+- The latest metadata API report returned null `cache_options` for both
+  active versions and the historic rollback version. This remains
+  API-unverified.
+- Historical deployed templates are documented as having no `cache` block.
+  Cloudflare's current configuration documentation says removing the
+  `cache` block disables Workers Cache. The new candidate release configs
+  explicitly set `cache.enabled` to false.
+- This evidence supports Workers Cache being disabled on the old deployments,
+  but the API did not independently confirm that state. Do not claim that a
+  purge was performed.
+- The candidate's `no-store` headers cannot recall copies already stored in
+  browsers or downstream clients under the old one-year public cache header.
+
+### Media inventory and residual risk
+
+The reviewed 2026-12-13 read-only Production D1 inventory recorded 1,570
+canonical referenced keys, all public at inventory time, zero private-only
+keys, and zero invalid references. It did not inventory unreferenced R2
+objects, embedded media URLs, or external/browser copies.
+
+No cache purge, new D1 query, R2 object read, deployment, rollback, secret
+change, or production write was performed during this December 20 review.
+Previously downloaded client copies cannot be remotely recalled. This residual
+risk must be recorded in the production activation decision.
+
+### Current disposition
+
+The release candidate is gate-ready. Production still serves the existing
+active versions above. The media privacy gate has not been activated.
+The December 20 G3 sign-off does not itself authorize upload, deployment,
+traffic activation, cache purge, rollback, or production data changes.
+A separate explicit production-window authorization is still required.
+
+
+## 16. December 20, 2026 — candidate upload and immediate rollback
+
+### Uploaded candidate
+
+- Worker: `lantern`.
+- Application source: `0456fec6a63ae8d1d0b4571561641ed51ca1de42`.
+- Uploaded version number: 54.
+- Uploaded version ID: `27d3f239-c852-4a68-9d02-505f50badc90`.
+- Upload completed: 2026-12-20 08:11:35 UTC.
+- Artifact SHA-256: `sha256:f7217589f2c191a01591ec8f297d2c2439a788eaccb7649eb635d40e1263d1c5`.
+- Cache metadata on version 54: `enabled=false`,
+  `cross_version_cache=false`.
+- Bindings verified on the uploaded version: ASSETS, production D1
+  `lantern_db`, production R2 `lantern_media`, and
+  `LANTERN_MEDIA_ORIGIN` targeting `lantern-media`.
+- Required secret names were present in version metadata; no secret
+  values were requested or exposed.
+- `LANTERN_ENABLE_PRODUCTION_WRITES` remains absent.
+
+### Traffic state after upload
+
+The post-upload deployment status check confirmed:
+
+- Deployment: `053ded69-4ea0-478b-9f0f-aec14e091876`.
+- Previous live version: `de1a66c6-d26f-46af-988f-ecb6ba3c520d`.
+- Previous live traffic: 100%.
+- Uploaded version 54 has not been deployed.
+- No production traffic change occurred during upload.
+
+### Immediate rollback for this candidate
+
+For a failure after activating version 54, the immediate rollback target
+is version 53, `de1a66c6-d26f-46af-988f-ecb6ba3c520d`, which was the last
+production version before this candidate.
+
+The earlier runbook target
+`93be1fa1-8ac2-49c7-adf3-2682b3be8365` is the historic pre-A1 Flask
+fallback. It is not the first rollback target for this December 20
+upgrade. Preserve it as a deeper fallback only.
+
+Before any rollback, recheck that version 53 still exists and inspect
+its bindings and deployment metadata. Any production rollback still
+requires separate explicit owner authorization.
+
+### Activation boundary
+
+No version deployment, traffic change, cache purge, media Worker
+deployment, D1 operation, R2 object operation, secret change, or
+production write was performed by this upload record.
+
+
+## 17. December 23, 2026 — current approved release candidate
+
+This dated clarification supersedes the December 20, 2026 candidate in §15 as
+the current approved release-candidate reference. It does not rewrite or remove
+the historical facts in §§1–16; those dated records remain as written.
+
+### Approved December 23 candidate
+
+| Field | Value |
+|---|---|
+| Application source commit | `3e315b1f1b1eaf04b26e97c7af06ade09385e293` |
+| Build ID | `lantern-2026-12-23T05-37-35-699Z-3e315b1f1b1e-83e7803b-e470-4ea0-a200-ccac5d374bd3` |
+| Artifact SHA-256 | `46ab7c1d70e758285adc4ae1693380e45d7806c653d1798d9a1c317d7041ed38` |
+| Gate status | G0, G1, G2, and G3 are marked `pass: true` in `docs/release-gates.json`; the file's `sourceCommit` is `3e315b1f1b1eaf04b26e97c7af06ade09385e293` |
+| Approval | Matching single-owner approval is recorded in `docs/release-signoff.json` for commit `3e315b1f1b1eaf04b26e97c7af06ade09385e293` |
+| G0 technical evidence | `docs/G0_STAGING_VERIFICATION_20261223.md` |
+
+The December 23, 2026 application source is the current approved release
+candidate. No independent human review and no independently signed build
+attestation are claimed.
+
+### Historical December 20 record boundary
+
+The December 20, 2026 candidate, upload record, and production-state
+observations in §§15–16 are historical records of that date. They are superseded
+by this section only as the current candidate reference and are not restated as
+current live production state. This section does not assert a current production
+deployment, active version, traffic state, or dashboard observation.
+
+### Production authorization boundary
+
+This approval and the G0 staging evidence do not authorize another production
+deployment, traffic change, production write, rollback, migration, or any other
+production action. Any future production operation still requires separate
+explicit owner authorization.

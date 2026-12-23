@@ -78,6 +78,13 @@ describe('media privacy authorization', () => {
     expect(videoRange.status).toBe(206)
     expect(videoRange.headers.get('content-range')).toBe('bytes 0-2/10')
     expect(videoRange.headers.get('cache-control')).toBe('no-store')
+
+    const invalidVideoRange = await callHandler(mediaHandler, {
+      env, ...options(VIDEO, { range: 'bytes=10-11' }),
+    })
+    expect(invalidVideoRange.status).toBe(416)
+    expect(invalidVideoRange.headers.get('content-range')).toBe('bytes */10')
+    expect(invalidVideoRange.headers.get('cache-control')).toBe('no-store')
   })
 
   it('marks denied, missing, and invalid-request error responses no-store', async () => {
@@ -86,6 +93,12 @@ describe('media privacy authorization', () => {
     const denied = await callHandler(mediaHandler, { env, ...options(COVER) })
     expect(denied.status).toBe(404)
     expect(denied.headers.get('cache-control')).toBe('no-store')
+    expect(denied.json).toMatchObject({
+      error: true,
+      statusCode: 404,
+      statusMessage: 'Media not found.',
+      message: 'Media not found.',
+    })
     const unknown = await callHandler(mediaHandler, { env, ...options('uploads/covers/999/unknown.png') })
     expect(unknown.status).toBe(404)
     expect(unknown.headers.get('cache-control')).toBe('no-store')
@@ -247,17 +260,36 @@ describe('media privacy authorization', () => {
   it('fails closed on D1 query errors and missing database bindings before storage access', async () => {
     const failed = fixture()
     const failingDb = failed.env.lantern_db
-    failingDb.prepare = () => ({ bind: () => ({ all: async () => { throw new Error('D1 unavailable') } }) })
+    const internalError = Object.assign(new Error('Private database diagnostic'), {
+      statusCode: 500,
+      unhandled: false,
+      fatal: false,
+      data: { secret: 'internal-value' },
+    })
+    failingDb.prepare = () => ({ bind: () => ({ all: async () => { throw internalError } }) })
     let bindingCalls = 0
     failed.env.LANTERN_MEDIA_ORIGIN = { fetch: async () => { bindingCalls++; return new Response('must not run') } }
-    expect((await callHandler(mediaHandler, { env: failed.env, ...options(COVER) })).status).toBe(500)
+    const d1Failure = await callHandler(mediaHandler, { env: failed.env, ...options(COVER) })
+    expect(d1Failure.status).toBe(500)
+    expect(d1Failure.headers.get('cache-control')).toBe('no-store')
+    expect(d1Failure.json).toMatchObject({
+      error: true,
+      statusCode: 500,
+      statusMessage: 'Server Error',
+      message: 'Server Error',
+    })
+    const serializedFailure = JSON.stringify(d1Failure.json)
+    expect(serializedFailure).not.toContain('Private database diagnostic')
+    expect(serializedFailure).not.toContain('internal-value')
     expect(failed.production.get).not.toHaveBeenCalled()
     expect(bindingCalls).toBe(0)
 
     const missing = fixture()
     missing.env.lantern_db = undefined
     missing.env.LANTERN_MEDIA_ORIGIN = { fetch: async () => { bindingCalls++; return new Response('must not run') } }
-    expect((await callHandler(mediaHandler, { env: missing.env, ...options(COVER) })).status).toBe(503)
+    const missingBinding = await callHandler(mediaHandler, { env: missing.env, ...options(COVER) })
+    expect(missingBinding.status).toBe(503)
+    expect(missingBinding.headers.get('cache-control')).toBe('no-store')
     expect(missing.production.get).not.toHaveBeenCalled()
     expect(bindingCalls).toBe(0)
   })

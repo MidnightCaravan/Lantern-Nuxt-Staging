@@ -1,4 +1,4 @@
-import { createError, getHeader, getMethod, getRequestHeaders, getRequestURL, getRouterParam, setResponseHeader, setResponseStatus } from 'h3'
+import { createError, getHeader, getMethod, getRequestHeaders, getRequestURL, getResponseHeader, getRouterParam, setResponseHeader, setResponseStatus } from 'h3'
 
 // Flask passes the raw request.headers object as R2's `range` for non-video
 // objects (worker.py:1154-1157). R2 reads that object's `length` property —
@@ -84,14 +84,78 @@ function buildMediaOriginRequest(event: any, rawKey: string): Request {
   })
 }
 
+
+// Nitro's production error serializer can overwrite Cache-Control on 404.
+// Return controlled JSON responses directly to preserve the media no-store
+// policy and prevent internal error details from reaching clients.
+function mediaErrorResponse(event: any, error: unknown): Response {
+  const candidate = (
+    typeof error === 'object' && error !== null ? error : {}
+  ) as { statusCode?: unknown }
+
+  const rawStatusCode = candidate.statusCode
+  const statusCode =
+    rawStatusCode === 404 || rawStatusCode === 416 || rawStatusCode === 503
+      ? rawStatusCode
+      : 500
+
+  const publicErrors: Record<number, {
+    statusMessage: string
+    message: string
+  }> = {
+    404: {
+      statusMessage: 'Media not found.',
+      message: 'Media not found.',
+    },
+    416: {
+      statusMessage: 'Range not satisfiable.',
+      message: 'Range not satisfiable.',
+    },
+    503: {
+      statusMessage: 'Media storage is not available.',
+      message: 'Media storage is not available.',
+    },
+  }
+
+  const publicError = publicErrors[statusCode] ?? {
+    statusMessage: 'Server Error',
+    message: 'Server Error',
+  }
+
+  const body = {
+    error: true,
+    url: getRequestURL(event).href,
+    statusCode,
+    statusMessage: publicError.statusMessage,
+    message: publicError.message,
+  }
+
+  const headers = new Headers({
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': "script-src 'none'; frame-ancestors 'none';",
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+  })
+
+  const contentRange = getResponseHeader(event, 'content-range')
+  if (typeof contentRange === 'string' && contentRange) {
+    headers.set('Content-Range', contentRange)
+  }
+
+  return new Response(JSON.stringify(body, null, 2), {
+    status: statusCode,
+    statusText: publicError.statusMessage,
+    headers,
+  })
+}
+
 export default defineEventHandler(async (event) => {
   try {
     return await serveMedia(event)
   } catch (error) {
-    // Authorization failures, missing objects, and other error responses must
-    // never be cached by a client or an intermediary.
-    setResponseHeader(event, 'Cache-Control', 'no-store')
-    throw error
+    return mediaErrorResponse(event, error)
   }
 })
 

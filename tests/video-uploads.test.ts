@@ -34,11 +34,29 @@ function setup(oldVideo = true) {
   return { staging, production, bucket, env }
 }
 
+type StatementWrapper = {
+  matches: (sql: string) => boolean
+  wrap: (statement: any) => any
+}
+
+const statementWrappers = new WeakMap<FakeD1, StatementWrapper[]>()
+
 function wrapStatement(db: FakeD1, matches: (sql: string) => boolean, wrap: (statement: any) => any) {
+  const existing = statementWrappers.get(db)
+  if (existing) {
+    existing.push({ matches, wrap })
+    return
+  }
+
+  const wrappers: StatementWrapper[] = [{ matches, wrap }]
+  statementWrappers.set(db, wrappers)
   const prepare = db.prepare.bind(db)
+
   vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
     const statement = prepare(sql)
-    return matches(sql) ? wrap(statement) : statement
+    return wrappers
+      .filter((entry) => entry.matches(sql))
+      .reduce((current, entry) => entry.wrap(current), statement)
   })
 }
 
@@ -215,6 +233,34 @@ describe('direct video upload', () => {
 })
 
 describe('multipart video upload', () => {
+  it('passes a known-length byte array to R2', async () => {
+    const { bucket, env } = setup()
+    const session = await makeSession(7, 'staging', env)
+    const { key, uploadId } = await startUpload(env, session)
+
+    let receivedPartBody: unknown = null
+    const originalResume = bucket.resumeMultipartUpload.getMockImplementation()
+    expect(originalResume).toBeDefined()
+
+    bucket.resumeMultipartUpload.mockImplementationOnce((uploadKey, id) => {
+      const upload = originalResume!(uploadKey, id)
+      const originalUploadPart = upload.uploadPart.bind(upload)
+      return {
+        ...upload,
+        uploadPart: async (partNumber, body) => {
+          receivedPartBody = body
+          return originalUploadPart(partNumber, body)
+        },
+      }
+    })
+
+    const result = await callHandler(partHandler, { env, ...partOptions(session, key, uploadId) })
+
+    expect(result.status).toBe(200)
+    expect(receivedPartBody).toBeInstanceOf(Uint8Array)
+    expect((receivedPartBody as Uint8Array).byteLength).toBe(5)
+    expect(new TextDecoder().decode(receivedPartBody as Uint8Array)).toBe('abcde')
+  })
   it('starts, uploads a part, and completes with the Worker-compatible key and D1 reference', async () => {
     const { staging, bucket, env } = setup()
     const session = await makeSession(7, 'staging', env)
