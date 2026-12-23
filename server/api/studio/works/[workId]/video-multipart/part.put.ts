@@ -1,4 +1,4 @@
-import { createError, getHeader, getRequestWebStream, getRouterParam, setResponseHeader } from 'h3'
+import { createError, getHeader, readRawBody, getRouterParam, setResponseHeader } from 'h3'
 import { assertSameOriginAndCsrf } from '../../../../../utils/lantern-auth'
 import { parseFlaskInteger } from '../../../../../utils/lantern-flask-integers'
 import { assertStudioWritable, ownedStudioWork, requireStudioIdentity, studioMutationBucket } from '../../../../../utils/lantern-studio'
@@ -37,10 +37,19 @@ export default defineEventHandler(async (event) => {
   if (declaredLength !== expectedBytes) {
     throw createError({ statusCode: 400, statusMessage: 'Video part size does not match the expected chunk size.' })
   }
-  // Flask also streams request.body into the multipart part (worker.py:586).
-  const body = getRequestWebStream(event) ?? new ReadableStream<Uint8Array>({
-    start(controller) { controller.close() },
-  })
+  // Buffer this individual part before passing it to R2. The byte array
+  // has a known length; this avoids the unknown-length stream produced by
+  // the Cloudflare/Nitro request adapter. Only one multipart chunk is buffered.
+  const rawBody = await readRawBody(event, false)
+  const body = typeof rawBody === 'string'
+    ? new TextEncoder().encode(rawBody)
+    : rawBody
+      ? new Uint8Array(rawBody)
+      : new Uint8Array()
+
+  if (body.byteLength !== expectedBytes) {
+    throw createError({ statusCode: 400, statusMessage: 'Video part size does not match the expected chunk size.' })
+  }
   try {
     const upload = studioMutationBucket(event, identity).resumeMultipartUpload(key, uploadId)
     const part = await upload.uploadPart(partNumber, body)
